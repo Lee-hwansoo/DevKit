@@ -13,18 +13,79 @@ source "$(dirname "${BASH_SOURCE[0]}")/../config/util_paths.sh" 2>/dev/null || {
 devkit_require "util_logging.sh"
 LOG_PREFIX="[Preflight]"
 
+check_wsl() {
+    local LOG_PREFIX="[WSL Check]" WSLCONFIG_CACHE WSLCONFIG WIN_HOME_RAW WIN_HOME
+    if ! grep -qi microsoft /proc/version 2>/dev/null; then
+        log_info "WSL2 not detected."
+        return 0
+    fi
+
+    log_ok "WSL2 environment detected."
+
+    # 1. Check systemd & Mirrored Networking
+    if [ -f "/etc/wsl.conf" ] && grep -qi "systemd[[:space:]]*=[[:space:]]*true" /etc/wsl.conf; then
+        log_ok "WSL2 systemd enabled (/etc/wsl.conf)."
+    else
+        log_warn "WSL2 systemd not enabled in /etc/wsl.conf. (Recommended for Docker service management)"
+    fi
+
+    # 2. Check GPU & GUI Acceleration
+    if [ -e "/dev/dxg" ]; then
+        log_ok "DirectX / D3D12 GPU device node (/dev/dxg) present."
+    else
+        log_warn "DirectX device node (/dev/dxg) not found. WSL2 GPU acceleration may be disabled."
+    fi
+
+    if [ -d "/mnt/wslg" ]; then
+        log_ok "WSLg GUI subsystem available (/mnt/wslg)."
+    fi
+
+    # 3. Mirrored networking — required for ROS 2 DDS multicast to cross the
+    # WSL2/Windows boundary; its absence is a classic silent discovery failure.
+    # Cache successful Windows home lookups to avoid starting PowerShell every time.
+    WSLCONFIG_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/devkit_wslconfig"
+    if [ -s "$WSLCONFIG_CACHE" ]; then
+        WSLCONFIG="$(cat "$WSLCONFIG_CACHE")"
+    else
+        WIN_HOME_RAW="$(devkit_timeout 10 powershell.exe -NoProfile -Command '$env:USERPROFILE' 2>/dev/null | tr -d '\r' || true)"
+        WSLCONFIG=""
+        if [ -n "$WIN_HOME_RAW" ]; then
+            WIN_HOME="$(wslpath "$WIN_HOME_RAW" 2>/dev/null || true)"
+            [ -n "$WIN_HOME" ] && WSLCONFIG="${WIN_HOME}/.wslconfig"
+        fi
+        if [ -n "$WSLCONFIG" ]; then
+            mkdir -p "$(dirname "$WSLCONFIG_CACHE")" 2>/dev/null || true
+            printf '%s' "$WSLCONFIG" > "$WSLCONFIG_CACHE" 2>/dev/null || true
+        fi
+    fi
+    if [ -n "$WSLCONFIG" ] && [ -f "$WSLCONFIG" ] && grep -qi 'networkingMode[[:space:]]*=[[:space:]]*mirrored' "$WSLCONFIG"; then
+        log_ok "Mirrored networking enabled (.wslconfig) — DDS multicast reaches the Windows host."
+    elif [ -n "$WSLCONFIG" ]; then
+        log_warn "networkingMode=mirrored not set in ${WSLCONFIG} — ROS 2 nodes on the Windows side will not be discovered."
+        log_warn "Fix (Windows 11 22H2+): add '[wsl2]' + 'networkingMode=mirrored' there, then 'wsl --shutdown'."
+        log_warn "On Windows 10 use ROS_LOCALHOST_ONLY=1 or a DDS discovery server instead."
+    else
+        log_info "Could not locate Windows .wslconfig — skipping networking audit."
+    fi
+}
+
 # check [cli-convention]: --help answers, a typo is refused. This once ran the
 # full audit and reported success for `check_preflight.sh --fix`.
 case "${1:-}" in
-    "") ;;
+    ""|--check|--wsl) ;;
     -h|--help)
-        echo "Usage: check_preflight.sh   (no options; audits host prerequisites for 'make build')"
+        echo "Usage: check_preflight.sh [--check|--wsl]   (audit Docker prerequisites, optionally with WSL; --wsl runs only WSL diagnostics)"
         exit 0 ;;
     *) log_error "Unknown option: $1"; exit 2 ;;
 esac
 
 # Strip colour when piped/redirected or NO_COLOR is set (see util_logging.sh).
 declare -F devkit_auto_color >/dev/null 2>&1 && devkit_auto_color
+
+if [ "${1:-}" = --wsl ]; then
+    check_wsl
+    exit 0
+fi
 
 errors=0
 warnings=0
@@ -59,15 +120,15 @@ while IFS='|' read -r tool blocking why; do
     fi
 done <<< "$HOST_REQUIRED"
 
-# 1. Docker CLI presence
+docker_runtimes=""
 if ! command -v docker >/dev/null 2>&1; then
     log_error "Docker CLI not found in PATH."
     log_detail  "Install Docker Engine (native Linux) or Docker Desktop with WSL2 integration." >&2
     errors=$((errors + 1))
 else
-    # 2. Docker daemon reachability. The output is kept: the NVIDIA runtime
-    # check below reads it too, and `docker info` costs ~300 ms a call.
-    if ! docker_info="$(docker info 2>/dev/null)"; then
+    # Query only the runtime names and reuse the result for the GPU check.
+    if ! docker_runtimes="$(devkit_docker_runtimes)"; then
+        docker_runtimes=""
         log_error "Docker daemon is not reachable."
         log_detail  "Native Linux: 'sudo systemctl start docker' and add your user to the 'docker' group ('sudo usermod -aG docker \$USER', then re-login)." >&2
         log_detail  "WSL2: start Docker Desktop and enable integration for this distro." >&2
@@ -85,7 +146,7 @@ else
         fi
         errors=$((errors + 1))
     elif ! awk -F. '{gsub(/^v/, ""); exit !($1 > 2 || ($1 == 2 && $2 >= 24))}' <<< "$compose_version"; then
-        log_error 'Docker Compose 2.24+ is required (include and service-scoped teardown).'
+        log_error 'Docker Compose 2.24+ is required for service-scoped teardown.'
         errors=$((errors + 1))
     fi
 
@@ -97,16 +158,7 @@ else
     fi
 fi
 
-# The NVIDIA runtime, in ONE place. An explicit GPU_MODE=nvidia without it fails
-# deep in docker with "could not select device driver", so refuse here; a GPU
-# the detector merely saw (HAS_NVIDIA, exported by make) under auto only warns,
-# since auto falls back to the iGPU/CPU profile.
-# Read from the Runtimes LIST, and only when the daemon answered at all: a host
-# whose name contains 'nvidia' passed with no runtime, and `docker info` still
-# prints its 350-byte Client block when the daemon is down, so an emptiness test
-# on that output blamed the toolkit for an unreachable daemon.
-docker_runtimes="$(devkit_timeout 10 docker info --format '{{range $r, $_ := .Runtimes}}{{$r}} {{end}}' 2>/dev/null || true)"
-if command -v docker >/dev/null 2>&1 && [ -n "${docker_runtimes// /}" ] && ! grep -qw nvidia <<< " ${docker_runtimes} "; then
+if [ -n "${docker_runtimes// /}" ] && ! grep -qw nvidia <<< "$docker_runtimes"; then
     if [ "${GPU_MODE:-auto}" = nvidia ]; then
         log_error "GPU_MODE=nvidia, but Docker has no NVIDIA runtime (nvidia-container-toolkit)."
         log_detail  "Fix: sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker" >&2
@@ -128,5 +180,8 @@ if [ "$warnings" -gt 0 ]; then
     log_warn "Preflight passed with ${warnings} warning(s)."
 else
     log_ok "Host prerequisites present (docker, compose v2, BuildKit, python3, git)."
+fi
+if [ "${1:-}" = --check ] && [ "${IS_WSL:-false}" = true ]; then
+    check_wsl
 fi
 exit 0

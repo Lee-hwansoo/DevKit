@@ -9,25 +9,26 @@ set -eo pipefail
 COMMAND="${1:-}"
 shift || true
 
+# Keep the host lookup side-effect free. This file is also mounted alone in Docker.
+ros_platform() {
+    case "$1" in
+        noetic)         echo 'focal 20.04 3.8 ros' ;;
+        foxy)           echo 'focal 20.04 3.8 ros2' ;;
+        humble|iron)    echo 'jammy 22.04 3.10 ros2' ;;
+        jazzy|kilted)   echo 'noble 24.04 3.12 ros2' ;;
+        lyrical|rolling) echo 'resolute 26.04 3.14 ros2' ;;
+        *) return 2 ;;
+    esac
+}
+
+if [ "$COMMAND" = ros-platform ]; then
+    ros_platform "${1:-}"
+    exit $?
+fi
+
 export DEBIAN_FRONTEND=noninteractive
 
-# A mirror that blinks is the most common build failure there is: one
-# unreachable archive.ubuntu.com and `apt-get update` leaves a half-read index,
-# then the install dies with "held broken packages" — which names neither the
-# mirror nor the network. apt retries on its own when told to, so set the policy
-# once here: every apt-get in this image or container inherits it, including the
-# ones the Dockerfile runs after `init-apt`. A no-op where we cannot write.
-# A mirror that blinks is the most common build failure there is: one
-# unreachable archive and `apt-get update` leaves a half-read index, then the
-# install dies with "held broken packages" — which names neither the mirror nor
-# the network. The timeouts matter as much as the retries: without them a mirror
-# that accepts the connection and then goes quiet holds apt (and the build, and
-# the CI job) until something else kills it. Three tries, each bounded, written
-# once here so every apt-get in this image or container inherits it — including
-# the ones the Dockerfile runs after `init-apt`. A no-op where we cannot write.
-# The curl fetches below carry --max-time for the same reason: --connect-timeout
-# bounds the handshake, and a server that accepts and then trickles held a CI
-# job until its 30-minute budget ran out.
+# Persist retry and timeout settings for apt calls in later Dockerfile layers.
 apt_policy() {
     [ -w /etc/apt/apt.conf.d ] 2>/dev/null || return 0
     printf 'Acquire::Retries "3";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' \
@@ -259,31 +260,18 @@ case "$COMMAND" in
         ;;
     setup-ros-repo)
         distro="${1:-humble}"
-        # Guard first: a typo'd distro would otherwise configure the wrong
-        # repository family and only fail much later, at package install.
-        case "$distro" in
-            humble|iron|jazzy|kilted|rolling|foxy|noetic) ;;
-            *)  log_error "Unknown ROS distro: '${distro}' (supported: humble iron jazzy kilted rolling foxy noetic)"
-                exit 2 ;;
-        esac
-        # /etc/os-release, not lsb_release: that binary drags python3 into
-        # every 20.04/22.04 base for one string this file already has.
+        platform="$(ros_platform "$distro")" || {
+            log_error "Unknown ROS distro: '${distro}' (see the supported distros in README.md)."
+            exit 2
+        }
+        read -r want _release _python family <<< "$platform"
         codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}")"
         [ -n "$codename" ] || { log_error "Cannot read the Ubuntu codename from /etc/os-release."; exit 1; }
-        # A distro built on the wrong Ubuntu release resolves nothing, and apt
-        # says so minutes later at install time. Refuse here, by name.
-        case "$distro" in
-            noetic|foxy) want=focal ;;
-            humble|iron) want=jammy ;;
-            jazzy|kilted|rolling) want=noble ;;
-            *) want="$codename" ;;
-        esac
         [ "$codename" = "$want" ] || {
             log_error "ROS ${distro} is published for Ubuntu ${want}, but this base is ${codename}."
             log_error "Set ROS_DISTRO=${distro} and let BASE_IMAGE follow it (check_env.sh derives the pair), or pick the distro for ${codename}."
             exit 1
         }
-        case "$distro" in noetic) family=ros ;; *) family=ros2 ;; esac
         # HTTP on purpose: packages.ros.org answers TLS with a *.osuosl.org
         # certificate, so https:// fails the hostname check and apt-get update
         # dies. Integrity comes from signed-by, which is apt's actual trust
@@ -309,7 +297,7 @@ case "$COMMAND" in
         # what failed. No --retry-all-errors: curl on 20.04 does not have it.
         curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "$key_url" -o "$tmp_key" || {
             log_error "Could not fetch the ROS archive key from ${key_url%%\?*} (network, or the key host rate-limited us)."
-            log_detail "Retry the build; the fetch already retried 5 times. ROS_SNAPSHOT_DATE=<date>|final uses the snapshot key host instead." >&2
+            log_error "The fetch retried five times. Use ROS_SNAPSHOT_DATE=<date>|final to select an available snapshot."
             rm -f "$tmp_key"; exit 1
         }
 
@@ -441,6 +429,7 @@ Usage: util_apt_helper.sh <command> [args...]
   restore-docker-clean          Undo init-apt's cache retention (shipped stages)
   purge-bootstrap [distro]      Drop the bootstrap tools where nothing depends on or requested them
   configure-snapshot <latest|YYYYMMDDTHHMMSSZ>
+  ros-platform       <ros_distro>  Print Ubuntu codename, release, Python and ROS repository family
   setup-ros-repo     <ros_distro>
   setup-cuda-repo    <cuda_version>
   update-rosdep      <ros_distro>

@@ -3,7 +3,7 @@
 매일 쓰는 것들입니다 — 규칙이 한 곳에서만 정의되는 구조, `mksync` 와 품질 루프, 셸 환경, 정리,
 템플릿 버전과 상류 갱신, CI. 처음 프로젝트를 만드는 순서는 [GETTING_STARTED.md](GETTING_STARTED.md),
 의존성 파일은 [DEPENDENCIES.md](DEPENDENCIES.md), 배포물은 [DEPLOY.md](DEPLOY.md) 가 소유합니다.
-문서 전체 지도는 [README](../README.md#-문서-안내) 에 있습니다.
+문서 전체 지도는 [README](../README.md#개발과-유지보수) 에 있습니다.
 
 ---
 
@@ -196,7 +196,7 @@ DevKit은 템플릿이므로, 이 위에 올린 프로젝트는 **어느 리비�
 ### 버전 규약
 
 버전의 "공개 API"는 **광고된 표면**입니다 — `make` 타겟, 컨테이너 내부 숏컷, `.env` 노브,
-그리고 `scripts/verify_repo.sh`가 검증하는 계약.
+그리고 `make verify`가 검증하는 계약.
 
 | 상승 | 파생 프로젝트에 주는 의미 |
 | --- | --- |
@@ -261,12 +261,16 @@ git diff HEAD upstream/main -- VERSION
 git log --oneline "v$(cat VERSION)"..upstream/main
 
 # 3) 커널 파일만 선별 병합 — src/ 와 .env 는 당신 것이므로 건드리지 않습니다
-git diff HEAD upstream/main -- Makefile config/ scripts/ docker/ docker-compose*.yml
-# 키트 소유 묶음은 한 단위입니다 — `scripts/verify_repo.sh` 가 Makefile·docker/·apt 목록·워크플로의
+git diff HEAD upstream/main -- Makefile config/ scripts/ docker/ compose.yaml
+# 키트 소유 파일은 묶어서 갱신합니다. `scripts/verify/`의 검사가 Makefile·docker/·apt 목록·워크플로의
 # 계약이기도 해서, 일부만 가져오면 4 단계의 `make verify` 가 가져오지 않은 파일을 가리키며 실패합니다.
-git checkout upstream/main -- Makefile config/ scripts/ docker/ docker-compose*.yml VERSION \
+git checkout upstream/main -- Makefile config/ scripts/ docker/ compose.yaml VERSION \
     .github/workflows/verify.yml .github/workflows/images.yml .github/workflows/images-deep.yml .github/actions/ \
     .editorconfig .clang-format .gitattributes .dockerignore
+
+# 이전 템플릿에서 Compose 파일을 직접 참조했다면 compose.yaml로 바꿉니다.
+# WSL만 점검하려면 bash scripts/check_preflight.sh --wsl을 실행합니다.
+git rm --ignore-unmatch docker-compose.common.yml docker-compose.dev.yml scripts/check_wsl.sh
 
 # 3b) 둘 다 항목을 더하는 파일은 손으로 병합합니다 (소유 표의 세 번째 부류) —
 #     통째로 가져오면 당신 패키지가, 통째로 두면 키트의 새 노브가 사라집니다.
@@ -301,6 +305,7 @@ make verify && make build && make test
 git status --porcelain   # 반드시 깨끗한 트리에서 (되돌릴 것이 섞이면 구분할 수 없습니다)
 
 git checkout upstream/main -- .          # 상류의 모든 파일 — 당신 것도 함께 덮입니다
+git rm --ignore-unmatch docker-compose.common.yml docker-compose.dev.yml scripts/check_wsl.sh
 git checkout HEAD -- src README.md LICENSE .github/workflows/project.yml \
     dependencies/dependencies.repos dependencies/overlay   # 되돌리기: 소유 표의 왼쪽 열
 git checkout HEAD -- .env.example dependencies/apt.txt dependencies/apt_ros.txt \
@@ -340,26 +345,15 @@ git diff HEAD upstream/main -- .env.example dependencies/apt.txt dependencies/ap
 
 ## 🤖 CI (GitHub Actions)
 
-네 워크플로가 네 티어를 이룹니다. 흔한 push 가 컨테이너 빌드를 기다리지 않도록 빠른 티어를 분리했고,
-이미지를 통째로 굽는 잡은 별도 워크플로(`images-deep.yml`)에 모아 cron·수동 전용으로 두었습니다 — push 나 PR 의
-체크 목록에는 아예 나타나지 않습니다. 넷 모두 `concurrency: cancel-in-progress` 로 같은 ref 의 이전 실행을 취소합니다.
-커밋 하나가 만드는 체크는 최대 5 개입니다(`verify` 2 · `images` 2 · `project` 1).
-
-> **호스트 OS 범위**: CI 는 **Ubuntu(네이티브 Linux)** 와 **macOS** 러너에서 돕니다. GitHub 에 WSL2 러너는 없으므로
-> WSL2 경로(`/proc/version` 판정·`/dev/dxg`·`/usr/lib/wsl`·WSLg 소켓)는 CI 가 아니라 README 지원 매트릭스의
-> **참조 호스트** 실측으로만 검증됩니다.
-
-**무엇을 바꾸면 무엇이 도나** — 경로 필터가 티어를 고르고, 잡은 병렬이라 벽시계는 가장 긴 잡 하나입니다.
-
-| 바뀐 경로 | 도는 것 | 벽시계 · 러너 시간 |
+| 워크플로 | 실행 조건 | 검증 범위 |
 | :--- | :--- | :--- |
-| 어디든 (`scripts/`, `config/`, `Makefile`, `docs/` …) | `verify.yml` 두 잡 | ~30 s · ~1 min |
-| `docker/**`, `dependencies/apt*.txt`, apt 헬퍼 두 파일 | + `images.yml` 두 잡 (`apt`: 키 경로 3 · CUDA 저장소 · ROS 해석 4 · dev apt 해석 3 / `image-stages`: 스테이지 빌드) | ~7 min · ~9 min |
-| `src/**`, `dependencies/**` | + `project.yml` (dev 이미지 빌드 → `mksync` → lint → test) | ~2 min · ~2 min |
-| 어떤 푸시에도 | `images-deep.yml`(`runtime-smoke` · `arm64-image` · `sif-artifact` · `prod-artifact`)은 돌지 않음 — 월요일 04:00 UTC cron 과 `gh workflow run images-deep` 만 | — |
+| `verify.yml` | 모든 push·PR, 수동 | Ubuntu와 macOS에서 계약 검증. Ubuntu에서 컨테이너와 동일한 버전의 `uv lock --check`, Dockerfile 검사, 파생 프로젝트 채택을 검증합니다. |
+| `images.yml` | Dockerfile, 설정, 스크립트, APT 매니페스트 변경, 월요일 03:00 UTC, 수동 | ROS·CUDA 저장소, APT 후보 패키지, Dockerfile 초기 스테이지를 검사합니다. 필요한 저장소에 닿지 못한 경우 해당 단계는 실패합니다. |
+| `images-deep.yml` | 이미지·배포 입력이 바뀐 PR, 월요일 04:00 UTC, 수동 | 전체 ROS 개발 이미지, ARM64 프로덕션 이미지, dev·ROS SIF, 실제 SLURM 단일 노드 실행을 검사합니다. |
+| `project.yml` | `src/**`, `dependencies/**`, `.env.example`, 루트 CMake 파일, 워크플로 변경, 수동 | 프로젝트의 개발 이미지를 띄우고 `mksync --locked`, 린트, 테스트를 실행합니다. |
 
-> 이 저장소는 공개라 Actions 분은 무제한입니다. 비공개로 바꾸면 macOS 분이 Linux 의 10 배로 계산되므로
-> `macos-host` 를 PR·main 푸시로 좁히는 것이 첫 조정입니다. 같은 브랜치에 연속 푸시하면 이전 실행은 취소됩니다.
+같은 ref에서 새 실행이 시작되면 이전 실행을 취소합니다. WSL2 전용 장치와 WSLg 검증 결과는 README의 참조 호스트 기록을 확인합니다.
+`main`의 브랜치 규칙에는 모든 PR에서 생성되는 `contracts + Dockerfile lint`와 `macOS host (BSD sed/awk/stat)`를 필수 검사로 지정할 수 있습니다. 이미지·배포 관련 PR은 `images-deep` 결과도 확인한 후 병합합니다.
 
 **켜고 끄기** — 코드를 고치지 않습니다. 켜짐·꺼짐의 진실은 GitHub 에 있고(`gh workflow list`), DevKit 은 그것을
 읽고 쓰는 스위치만 제공합니다 — `.env` 에 값을 두면 GitHub 이 읽지 못하는 사본이 되어 어긋날 뿐이라 두지 않습니다.
@@ -376,52 +370,34 @@ git diff HEAD upstream/main -- .env.example dependencies/apt.txt dependencies/ap
 `workflow_dispatch` 도 막히므로 무거운 잡을 손으로 돌리려면 먼저 켭니다. `make verify` 의 [host-prereqs] 가 이 스위치를
 스텁 `gh` 위에서 실행으로 검증합니다.
 
-네 워크플로가 공유하는 것: 토큰은 `permissions: contents: read` 로 체크아웃만 읽고, 이미지 잡은 먼저
-`.github/actions/gate`(계약 스위트, 필요하면 러너 디스크 정리)를 거칩니다. Dockerfile 을 **직접** 빌드하는 잡
-(`image-stages` · `arm64-image` · `prod-artifact`)은 BuildKit 레이어를 Actions 캐시(`type=gha`, 타겟별 scope)에
-남겨 다음 push 에서 바뀌지 않은 레이어를 다시 빌드하지 않습니다. `make build`·`make bake-prod` 를 거치는 잡
-(`images-deep.yml` 의 `runtime-smoke` · `sif-artifact`, 그리고 `project.yml`)은 개발자가 실제로 밟는 경로 자체가
-검증 대상이라 캐시를 두지 않습니다.
+GitHub 토큰은 체크아웃 읽기 권한만 사용합니다. 이미지 잡은 공통 계약 검사를 먼저 실행합니다.
+Dockerfile을 직접 빌드하는 잡은 BuildKit 레이어 캐시를 사용합니다. `make build`와 `make bake-prod`를 검사하는 잡은 개발자가 쓰는 명령을 그대로 실행합니다.
 
-### `verify.yml` — 빠른 티어 (모든 push · PR, 이미지 빌드 없음)
+### 전체 이미지 검사
 
-| 잡 | 러너 | 무엇을 증명하나 |
-| :--- | :--- | :--- |
-| `contracts` | ubuntu | `make verify`(계약 전체) · 이름을 adopt 하고 스타터·README 를 바꾼 **포크 복사본**에서도 통과 · tty·BASH_ENV 없는 `ubuntu:22.04` 컨테이너에서 `util_aliases.sh` 부트스트랩 · 네이티브 Linux 호스트 감지(`IS_WSL=false`, GPU 플래그, DXG 마운트 중립) · `docker build --check` 멀티스테이지 린트 |
-| `macos-host` | macos | 같은 `make verify` 를 bash 3.2 · BSD sed/awk/stat 위에서 · macOS 호스트 감지가 cpu 프로필로 해석 · 모든 스크립트가 `--help` 에 0 으로 응답 |
-
-### `images.yml` — 중간 티어 (이미지를 굽지 않는 검사)
-
-트리거: `docker/**` · `scripts/util_apt_helper.sh` · `scripts/util_cuda_apt.sh` · `dependencies/apt.txt` · `dependencies/apt_ros.txt` ·
-워크플로 자신 · 매주 월요일 03:00 UTC · 수동. 파생 프로젝트의 의존성(`src/pyproject.toml`, `.repos`)은 여기서 보지 않습니다 —
-그것은 `project.yml` 의 몫입니다.
-
-| 잡 | 무엇을 증명하나 |
+| 잡 | 검사하는 동작 |
 | :--- | :--- |
-| `apt` | 한 잡 안에서 네 단계: 컨테이너 안(tty 없음)에서 `setup-ros-repo` — noetic/20.04, humble/22.04, humble 스냅샷 키 · CUDA 저장소 핀 · `apt*.txt` 의 dev 선택 전체가 foxy(final) · noetic · humble · jazzy 각자의 인덱스에서 해석 · Dockerfile 의 apt 목록이 20.04 · 22.04 · 24.04 에서 해석. 실패한 배포판은 단계 로그가 이름으로 말합니다 |
-| `image-stages` | `base`·`build-core` 실제 빌드 — BASH_ENV 배선, 관리 인터프리터의 non-root 실행, uid/gid 충돌 해소(macOS 501:20, 이름 충돌 시 원인 명시) |
+| `contracts` | 이미지 잡이 시작되기 전 Ubuntu 기본 러너와 Ubuntu 24.04에서 계약을 한 번씩 실행 |
+| `runtime-smoke` | 전체 ROS 이미지 빌드, 컨테이너 시작, `rclpy` 임포트, `mksync` 이후의 가상환경 |
+| `arm64-image` | QEMU에서 ARM64 프로덕션 이미지 실행, 임의 UID의 가상환경 접근, 아티팩트 아키텍처 이름 |
+| `sif-artifact` | Ubuntu 24.04와 Apptainer로 dev OCI 아카이브를 SIF로 변환하고 Jazzy SIF를 직접 빌드. 체크섬, OCI 출처, 종료 코드 0과 7, 실제 단일 노드 SLURM에서의 `rclpy` 임포트 |
+| `prod-artifact` | dev, Humble, Jazzy, Lyrical 프로덕션 이미지의 가상환경, ROS 초기화, 런타임 매니페스트 |
 
-### `images-deep.yml` — 무거운 티어 (이미지를 통째로 굽는 잡)
+수동 검증은 대상 ref를 지정해 실행합니다.
 
-트리거: 매주 월요일 04:00 UTC · `gh workflow run images-deep`. push·PR 에는 나타나지 않습니다 — 잡마다
-15~45 분이 들고, 체크 목록에 "Skipped" 줄만 남기기 때문입니다. **이미지 관련 변경을 병합하기 전에 한 번 돌리세요.**
+```bash
+gh workflow run images-deep --ref my-branch
+```
 
-| 잡 | 무엇을 증명하나 |
-| :--- | :--- |
-| `runtime-smoke` | 전체 ROS 이미지 → `make start` → 비-bash 프로세스에서 `import rclpy` → `mksync` 후 venv 활성·명명 → ROS venv 가 시스템 인터프리터인지 |
-| `arm64-image` | QEMU 로 arm64 `base` 빌드, 아키텍처 태그와 `sif_arch` 일치 |
-| `sif-artifact` | 실제 Apptainer 로 prod SIF 굽기 — sha256·provenance 사이드카, 호출 uid 의 venv 접근, `src/` 미포함, 실행 기록의 종료 코드 전파(0 과 7) |
-| `prod-artifact` | `prod-runtime` 체인(dev · ros) — 임의 uid 에서 venv 유지, ROS 는 시스템 인터프리터·빈 `/opt/uv`, dev 는 부트스트랩 도구 부재, 매니페스트의 템플릿 버전 |
+### 로컬에서 필요한 검사만 실행
 
-### `project.yml` — 파생 프로젝트의 루프
+`make verify`는 모든 계약을 실행합니다. 개별 작업을 점검할 때는 영역을 선택합니다.
+실제 검사는 `scripts/verify/` 아래에 있습니다. 각 파일의 슬러그가 문서에 인용한 계약 이름입니다.
 
-트리거: `src/**` · `dependencies/**` · 워크플로 자신 · 수동. `make verify → setup → build → start → mksync → lint → test`.
-키트가 아니라 **당신의 코드**를 검증하며, 포크가 자기 것으로 손볼 파일은 이것 하나입니다
-([GETTING_STARTED.md](GETTING_STARTED.md#5-ci--githubworkflowsprojectyml)).
-
-> `config/**` 변경은 런타임 잡을 트리거하지 않습니다 — 그 부류의 회귀(`LD_LIBRARY_PATH` 오염, venv 미활성,
-> tty 없는 MOTD)는 호스트에서 도는 계약으로 고정돼 있어 빠른 티어가 바로 잡습니다.
-> 병합 전에는 `runtime-smoke` 를 수동으로 한 번 돌리는 것을 권장합니다.
+```bash
+bash scripts/verify_repo.sh --list
+make verify CHECKS=hpc
+```
 
 ---
 

@@ -1,12 +1,5 @@
-# =============================================================================
-# .github/workflows/images-deep.yml — the jobs that build a WHOLE image: the
-# production artifacts, the runtime smoke test, the arm64 stages and the SIF
-# conversion. They cost 15-45 minutes each and cannot say anything a push has
-# not already been told by the cheap tier, so they run on the weekly cron and
-# on request — never on a push or a pull request, where they only added five
-# "Skipped" rows to every commit's check list.
-#   gh workflow run images-deep        # before merging anything image-shaped
-# =============================================================================
+# Full-image checks for changes to the template's build and deployment paths.
+# The schedule checks for upstream drift. workflow_dispatch can test any ref.
 name: images-deep
 
 # The token can read the checkout and nothing else.
@@ -14,6 +7,21 @@ permissions:
   contents: read
 
 on:
+  pull_request:
+    paths:
+      - '.dockerignore'
+      - '.env.example'
+      - '.github/actions/gate/**'
+      - '.github/workflows/images-deep.yml'
+      - 'Makefile'
+      - 'VERSION'
+      - 'config/**'
+      - 'dependencies/**'
+      - 'docker/**'
+      - 'compose.yaml'
+      - 'scripts/**'
+      - 'src/pyproject.toml'
+      - 'src/uv.lock'
   schedule:
     # Monday 04:00 UTC, an hour after the cheap tier.
     - cron: '0 4 * * 1'
@@ -24,7 +32,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  contracts:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/gate
+
   runtime-smoke:
+    needs: contracts
     name: runtime smoke (build, run, ROS python)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -36,6 +56,7 @@ jobs:
       - uses: ./.github/actions/gate
         with:
           reclaim-disk: 'true'
+          verify: 'false'
       - name: setup (.env + completion + xauth)
         run: make setup
       - name: build and start (GPU_MODE=auto resolves to cpu here)
@@ -64,28 +85,28 @@ jobs:
         run: make down ENV=ros
 
   arm64-image:
-    name: arm64 stages (Apple Silicon -> HPC)
+    needs: contracts
+    name: ARM64 production image (QEMU)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-      - uses: ./.github/actions/gate
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - name: build the arm64 base stage
-        uses: docker/build-push-action@v6
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: build the ARM64 production image
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/Dockerfile
-          target: base
+          target: prod-runtime
           platforms: linux/arm64
           build-args: |
             BASE_IMAGE=ubuntu:22.04
             ROS_DISTRO=humble
           tags: devkit-ci:arm64
           load: true
-          cache-from: type=gha,scope=arm64-base
-          cache-to: type=gha,mode=max,scope=arm64-base
+          cache-from: type=gha,scope=arm64-prod
+          cache-to: type=gha,mode=max,scope=arm64-prod
       # A Mac developer bakes for an x86 cluster and vice versa. The arch that
       # names the artifact must be the arch the image actually is.
       - name: the arm64 image must be arm64, and sif_arch must agree
@@ -98,98 +119,158 @@ jobs:
             devkit_require util_sif_common.sh
             sif_arch')
           [ "$named" = arm64 ] || { echo "sif_arch names '$named' for an arm64 target"; exit 1; }
+          docker run --rm --platform linux/arm64 --user 4321:4321 devkit-ci:arm64 python3 -c '
+          import os, platform, sys
+          assert platform.machine() == "aarch64", platform.machine()
+          assert sys.prefix.endswith("/install/.venv"), sys.prefix
+          assert os.getuid() == 4321, os.getuid()
+          '
 
   sif-artifact:
-    name: SIF conversion and run (real Apptainer)
-    runs-on: ubuntu-latest
+    needs: contracts
+    name: SIF conversion and run (${{ matrix.flavour }})
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavour: dev
+            distro: humble
+          - flavour: ros
+            distro: jazzy
+    env:
+      SIF_FILE: ${{ github.workspace }}/devkit-ci.sif
     steps:
       - uses: actions/checkout@v5
-      # No layer cache: `make bake-prod` is the path under test.
       - uses: ./.github/actions/gate
         with:
           reclaim-disk: 'true'
-      - name: install apptainer
+          verify: 'false'
+      - name: install Apptainer
         run: |
-          version=1.5.3
-          curl -fsSLO "https://github.com/apptainer/apptainer/releases/download/v${version}/apptainer_${version}_amd64.deb"
-          sudo apt-get install -y "./apptainer_${version}_amd64.deb"
+          version=1.5.4
+          package="apptainer_${version}_amd64.deb"
+          curl -fsSLO --retry 3 "https://github.com/apptainer/apptainer/releases/download/v${version}/$package"
+          echo "281cf9bd68f16b6f7c34a3a94d77668bc327b9c09db0412ce7890162734a97f7  $package" | sha256sum --check
+          sudo apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y "./$package"
           apptainer --version
-      # Apptainer runs as the invoking UID; verify access to the baked venv.
-      - name: bake a production SIF
+      - name: build the production artifact
+        env:
+          DEVKIT_FLAVOUR: ${{ matrix.flavour }}
+          DEVKIT_DISTRO: ${{ matrix.distro }}
         run: |
           make setup
-          make bake-prod ENV=dev
-          ls -lh ./*.sif ./*.sif.sha256 ./*.sif.provenance
-      - name: the artifact must identify itself
+          if [ "$DEVKIT_FLAVOUR" = dev ]; then
+            make bake-prod ENV=dev ROS_DISTRO="$DEVKIT_DISTRO" BAKE_FORMAT=oci
+            bash scripts/apptainer_bake.sh --import-oci "${SIF_FILE%.sif}.oci.tar"
+          else
+            make bake-prod ENV=ros ROS_DISTRO="$DEVKIT_DISTRO"
+          fi
+      - name: verify the SIF and run it as the invoking user
         run: |
-          sif=$(ls ./*.sif | head -1)
-          grep -qE '^[0-9a-f]{64} ' "${sif}.sha256" || { echo "no sha256 sidecar"; exit 1; }
-          grep -q '^oci_image_id=sha256:' "${sif}.provenance" || { cat "${sif}.provenance"; exit 1; }
-          grep -q '^base_image=' "${sif}.provenance" || { cat "${sif}.provenance"; exit 1; }
-      - name: the SIF venv must be accessible to the invoking uid
+          sha256sum --check "${SIF_FILE}.sha256"
+          grep -q '^oci_image_id=sha256:' "${SIF_FILE}.provenance"
+          grep -q '^base_image=' "${SIF_FILE}.provenance"
+          apptainer exec "$SIF_FILE" test ! -e /workspace/src
+          DEVKIT_VERIFY_SIF_HASH=1 SLURM_RUN_ROOT="$RUNNER_TEMP/sif-runs" make run-sif SIF_MODE=prod \
+            RUN_ARGS='python3 -c "import sys; assert sys.prefix.endswith(\"/install/.venv\"), sys.prefix"'
+          grep -q '^exit_status=0' "$RUNNER_TEMP"/sif-runs/devkit-local-*.txt
+          grep -q '^oci_image_id=sha256:' "$RUNNER_TEMP"/sif-runs/devkit-local-*.txt
+      - name: verify a failing SIF job records its exit status
         run: |
-          sif=$(ls ./*.sif | head -1)
-          # No --env here: sif_entry_args probes for it and the production
-          # entrypoint does not take it. Hardcoding it fails with a bare
-          # "exec: --: invalid option".
-          # One line: a YAML block keeps its indentation, and python3 -c reads
-          # that as an IndentationError before it ever looks at the venv.
-          apptainer exec "$sif" /entrypoint.sh python3 -c 'import sys, pathlib; print("interpreter:", sys.executable); assert "/install/.venv/" in sys.executable, sys.executable; assert pathlib.Path(sys.executable).exists()'
-      - name: production excludes sources and exposes the venv interpreter
-        run: |
-          sif=$(ls ./*.sif | head -1)
-          # src/ is not in a production artifact; only install/ is. This is the
-          # claim docs/SLURM.md makes to readers, asserted rather than promised.
-          apptainer exec "$sif" test ! -e /workspace/src \
-            || { echo "the production SIF still carries src/"; exit 1; }
-          apptainer exec "$sif" sh -c 'command -v python3 | grep -q "/install/.venv/bin/"'
-      - name: a job run must leave a closed record
-        run: |
-          sif=$(ls ./*.sif | head -1)
-          SLURM_RUN_ROOT="$PWD/runs" bash scripts/slurm_run.sh "$sif" 'python3 -c "print(1)"'
-          record=$(ls runs/devkit-local-*.txt | head -1)
-          cat "$record"
-          grep -q '^exit_status=0' "$record" || { echo "the record has no exit status"; exit 1; }
-          grep -q '^oci_image_id=' "$record" || { echo "the record does not reach the OCI image"; exit 1; }
-      - name: a failing job must be recorded as failing
-        run: |
-          sif=$(ls ./*.sif | head -1)
           rc=0
-          SLURM_RUN_ROOT="$PWD/runs-fail" bash scripts/slurm_run.sh "$sif" 'exit 7' || rc=$?
-          [ "$rc" = 7 ] || { echo "slurm_run.sh returned $rc, not the job's 7"; exit 1; }
-          grep -q '^exit_status=7' "$(ls runs-fail/devkit-local-*.txt | head -1)" \
-            || { echo "a failed job was not recorded as failed"; exit 1; }
+          SLURM_RUN_ROOT="$RUNNER_TEMP/sif-failure" bash scripts/slurm_run.sh "$SIF_FILE" 'exit 7' || rc=$?
+          [ "$rc" = 7 ]
+          grep -q '^exit_status=7' "$RUNNER_TEMP"/sif-failure/devkit-local-*.txt
+      - name: run the ROS SIF through Slurm
+        if: matrix.flavour == 'ros'
+        run: |
+          sudo apt-get -o Acquire::Retries=3 install -y munge slurmctld slurmd slurm-client
+          host=$(hostname -s)
+          node=$(sudo slurmd -C | awk '/^NodeName=/{print; exit}' | sed -E 's/[[:space:]]+RealMemory=[0-9]+.*/ RealMemory=1024/')
+          test -n "$node"
+          sudo install -d -o slurm -g slurm /var/lib/slurm/slurmctld
+          sudo install -d /var/spool/slurmd
+          sudo tee /etc/slurm/slurm.conf >/dev/null <<EOF
+          ClusterName=devkit
+          SlurmctldHost=$host
+          SlurmUser=slurm
+          AuthType=auth/munge
+          StateSaveLocation=/var/lib/slurm/slurmctld
+          SlurmdSpoolDir=/var/spool/slurmd
+          ProctrackType=proctrack/linuxproc
+          TaskPlugin=task/none
+          $node State=UNKNOWN
+          PartitionName=local Nodes=$host Default=YES MaxTime=10 State=UP
+          EOF
+          sudo systemctl restart munge
+          sudo systemctl restart slurmctld slurmd
+          timeout 45 bash -c 'until sinfo --noheader --format=%t 2>/dev/null | grep -qx idle; do sleep 1; done'
+          SLURM_RUN_ROOT="$RUNNER_TEMP/slurm-runs" make run-sif SIF_MODE=slurm ENV=ros \
+            DEVKIT_SLURM_CPUS_PER_TASK=1 DEVKIT_SLURM_MEM=512M DEVKIT_SLURM_TIME=00:03:00 \
+            DEVKIT_SLURM_EXTRA_ARGS=--wait RUN_ARGS='python3 -c "import rclpy; print(rclpy.__file__)"'
+          grep -q '^exit_status=0' "$RUNNER_TEMP"/slurm-runs/devkit-*.txt
+          grep -q '^sha256_verified=' "$RUNNER_TEMP"/slurm-runs/devkit-*.txt
+      - name: show Slurm diagnostics
+        if: failure() && matrix.flavour == 'ros'
+        run: |
+          sudo journalctl -u slurmctld -u slurmd --no-pager -n 70 || true
+          find logs -maxdepth 1 -type f -exec tail -n 50 {} + 2>/dev/null || true
 
   prod-artifact:
-    name: production artifact (${{ matrix.flavour }}, non-root, venv intact)
+    needs: contracts
+    name: production image (${{ matrix.label }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        flavour: [dev, ros]
+        include:
+          - label: dev
+            flavour: dev
+            base: '22.04'
+            distro: humble
+            python: '3.10'
+          - label: ROS Humble
+            flavour: ros
+            base: '22.04'
+            distro: humble
+            python: '3.10'
+          - label: ROS Jazzy
+            flavour: ros
+            base: '24.04'
+            distro: jazzy
+            python: '3.12'
+          - label: ROS Lyrical
+            flavour: ros
+            base: '26.04'
+            distro: lyrical
+            python: '3.14'
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/gate
         with:
           reclaim-disk: 'true'
-      - uses: docker/setup-buildx-action@v3
+          verify: 'false'
+      - uses: docker/setup-buildx-action@v4
       - name: build the production runtime
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/Dockerfile
           target: prod-runtime
           build-args: |
             PROD_ENV=${{ matrix.flavour }}
-            BASE_IMAGE=ubuntu:22.04
-            ROS_DISTRO=humble
+            BASE_IMAGE=ubuntu:${{ matrix.base }}
+            ROS_DISTRO=${{ matrix.distro }}
+            UV_PYTHON=${{ matrix.python }}
             WORKSPACE_PATH=/workspace
           tags: devkit-ci:prod
           load: true
-          cache-from: type=gha,scope=prod-${{ matrix.flavour }}
-          cache-to: type=gha,mode=max,scope=prod-${{ matrix.flavour }}
+          cache-from: type=gha,scope=prod-${{ matrix.flavour }}-${{ matrix.distro }}
+          cache-to: type=gha,mode=max,scope=prod-${{ matrix.flavour }}-${{ matrix.distro }}
       # The failure was silent: with the interpreter under /root, PATH fell
       # through to /usr/bin/python3 and the venv vanished from sys.path. An
       # arbitrary uid (Apptainer, OpenShift) is what exposes it.
@@ -206,7 +287,11 @@ jobs:
       # gone — check [sif-contract] pins the Dockerfile side of this.
       - name: the ROS artifact runs on the system interpreter and ships no managed one
         if: matrix.flavour == 'ros'
+        env:
+          EXPECTED_ROS_DISTRO: ${{ matrix.distro }}
         run: |
+          docker run --rm devkit-ci:prod python3 -c 'import rclpy; print(rclpy.__file__)'
+          [ "$(docker run --rm devkit-ci:prod printenv ROS_DISTRO)" = "$EXPECTED_ROS_DISTRO" ]
           docker run --rm --entrypoint sh devkit-ci:prod -c '
             py=$(readlink -f "$(command -v python3)")
             case "$py" in /usr/bin/python3*) ;; *) echo "venv python is $py, not the system interpreter"; exit 1 ;; esac

@@ -28,6 +28,16 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+      - name: read the workspace uv version
+        id: uv
+        run: |
+          source config/util_paths.sh
+          version=$(devkit_env_value UV_VERSION .env.example)
+          printf 'version=%s\n' "${version:-$(sed -n 's/^ARG UV_VERSION=//p' docker/Dockerfile)}" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ steps.uv.outputs.version }}
+          enable-cache: false
       # The contract suite. Needs neither docker nor .env.
       - run: make verify
       # A fork that did what GETTING_STARTED says — adopted its name, removed

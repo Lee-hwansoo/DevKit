@@ -15,11 +15,17 @@ on:
     paths:
       - 'src/**'
       - 'dependencies/**'
+      - '.env.example'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
       - '.github/workflows/project.yml'
   pull_request:
     paths:
       - 'src/**'
       - 'dependencies/**'
+      - '.env.example'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
       - '.github/workflows/project.yml'
   workflow_dispatch:
 
@@ -49,7 +55,12 @@ jobs:
       # carries the runners. UV_EXTRA comes from .env.example/.env, so a heavy
       # extra (torch) is paid for here whenever the project declares one.
       - name: sync the workspace
-        run: make exec CMD='mksync'
+        run: |
+          if [ -f src/pyproject.toml ]; then
+            make exec CMD='mksync --locked'
+          else
+            make exec CMD='mksync'
+          fi
       # The dev image does not install clang-format: it pulls libllvm for 230 MB,
       # so dependencies/apt.txt keeps it commented out. mlint fails closed on
       # C/C++ sources without a formatter — correct, and here it means "the C/C++

@@ -30,10 +30,6 @@ export WS_VENV_PY="${WS_VENV}/bin/python3"
 export WS_CCACHE_DIR="/cache/ccache"
 export WS_UV_CACHE_DIR="/cache/uv"
 
-# devkit_env_value <key> [env_file] — the last assignment of <key> in .env,
-# with the quotes and CR compose tolerates stripped. READ, never source: .env is
-# data, not code, and make's `export` does not reach $(shell …), so every caller
-# that needs a value before compose runs has to read the file itself.
 # devkit_resolve_path <path> — absolute, with '..' and symlinks resolved. Used
 # before anything destructive: a string test let '<ws>/cache/../../<ws>' pass a
 # "must contain cache" guard and reach `rm -rf` on the workspace itself.
@@ -100,6 +96,10 @@ devkit_timeout() {
     fi
 }
 
+devkit_docker_runtimes() {
+    devkit_timeout 10 docker info --format '{{range $r, $_ := .Runtimes}}{{$r}} {{end}}' 2>/dev/null
+}
+
 # devkit_overlay_setup — the setup.bash a build in THIS workspace produced.
 # ROS 1's catkin_make writes devel/ and only fills install/ when asked for it,
 # so a dev build's packages were invisible to every shell that looked only at
@@ -118,10 +118,8 @@ devkit_overlay_setup() {
     return 1
 }
 
-# devkit_env_entries <file> — every assignment of a .env file as 'KEY<TAB>VALUE',
-# read the way compose reads it: one pair of surrounding quotes dropped, an
-# unquoted ' # …' tail is a comment, CR and trailing blanks stripped. The ONE
-# parser for .env syntax; make and every script read through it.
+# Read assignments as literal KEY<TAB>VALUE pairs. Strip outer quotes,
+# unquoted inline comments, CR and trailing blanks.
 devkit_env_entries() {
     local tab; tab="$(printf '\t')"
     [ -f "$1" ] || return 0
@@ -134,7 +132,18 @@ devkit_env_entries() {
 
 devkit_env_value() {
     local key="$1" file="${2:-${WS_ROOT}/.env}"
-    devkit_env_entries "$file" | awk -F'\t' -v k="$key" '$1 == k { v = $2 } END { printf "%s", v }'
+    devkit_env_entries "$file" | awk -F'\t' -v k="$key" '$1 == k { v = substr($0, length($1) + 2) } END { printf "%s", v }'
+}
+
+# Callers with a derived default treat empty values as missing.
+devkit_env_setting() {
+    local key="$1" file="${2:-${WS_ROOT}/.env}" defaults="${3:-}" value
+    value="$(devkit_env_value "$key" "$file")" || return
+    if [ -n "$value" ]; then
+        printf '%s' "$value"
+    else
+        devkit_env_value "$key" "${defaults:-${file}.example}"
+    fi
 }
 
 # devkit_env_render <ambient-regex> <file…> — the .env files as make syntax.
@@ -168,7 +177,7 @@ devkit_env_render() {
     done
     for (( i = $#; i >= 1; i-- )); do
         devkit_env_entries "${!i}" | devkit_env_escape \
-            | awk -F'\t' -v re="^(${ambient})\$" '$1 ~ re { print $1 " = " $2 }'
+            | awk -F'\t' -v re="^(${ambient})\$" '$1 ~ re { print $1 " = " substr($0, length($1) + 2) }'
     done
 }
 

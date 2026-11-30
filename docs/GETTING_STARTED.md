@@ -10,7 +10,7 @@ DevKit 을 복제해 **내 프로젝트**로 만드는 순서입니다. 키트�
 
 | 파생 프로젝트가 소유 (마음껏 고침) | 키트가 소유 (상류에서 갱신, 계약이 지킴) |
 | :--- | :--- |
-| `src/` — 코드, `pyproject.toml`, `uv.lock` | `Makefile`, `docker/`, `docker-compose*.yml` |
+| `src/` — 코드, `pyproject.toml`, `uv.lock` | `Makefile`, `docker/`, `compose.yaml` |
 | `dependencies/dependencies.repos`, `dependencies/overlay/` | `config/`, `scripts/` |
 | `.env` (로컬 — 커밋되지 않습니다) | `scripts/verify_repo.sh` 의 계약 |
 | `.github/workflows/project.yml` | `.github/workflows/verify.yml`, `images.yml`, `images-deep.yml`, `.github/actions/` |
@@ -55,7 +55,7 @@ make adopt NAME=my-robot DESC='One line about it'
 | 항목 | 결정 |
 | :--- | :--- |
 | `ENV` | `ros` 로 두면 ROS 스택, `dev` 는 ROS 없는 C++/Python 전용. 여기에 적어 두면 `make` 마다 `ENV=dev` 를 붙이지 않습니다 |
-| `ROS_DISTRO` | 배포판 하나 — 현재 지원 중인 ROS 2 는 `humble`(2027-05)·`jazzy`(2029-05)·`kilted`(2026-11)·`rolling`. `iron`(2024-11 EOL)·`foxy`(2023-05 EOL)·ROS 1 `noetic`(2025-05 EOL)은 **레거시 티어**입니다 — 빌드되고 계약도 검증하지만 상류 보안 업데이트가 없습니다. Ubuntu 릴리스와 Python 이 따라옵니다. ROS 를 쓰지 않으면 그대로 두고 `ENV=dev` 만 사용 |
+| `ROS_DISTRO` | 새 ROS 2 프로젝트에는 `jazzy`를 권장합니다. `humble`은 호환 기본값입니다. `lyrical`은 로컬 개발·프로덕션 이미지에서 `rclpy` 실행을 확인했습니다. `rolling`은 개발 배포판으로 패키지 가용성이 바뀝니다. `kilted`, `iron`, `foxy`, ROS 1 `noetic`은 레거시 배포판입니다. Ubuntu와 Python 버전은 배포판을 따라갑니다. |
 | `UV_EXTRA` | `pyproject.toml` 에 extras 를 선언한 뒤 팀이 기본으로 쓸 것(예: `gpu`). 선언 전에는 비워 둡니다 |
 | `ROS_DOMAIN_ID` | 같은 네트워크의 다른 팀과 겹치지 않는 값 |
 | `DEVKIT_SLURM_*`, `SLURM_DATA_ROOT` … | 클러스터를 쓴다면 사이트 값 ([SLURM.md](SLURM.md)) |
@@ -97,7 +97,7 @@ CI 스위치는 `make ci`(상태) · `make ci-on` · `make ci-off` 입니다. �
 
 ```bash
 make ci                              # 워크플로별 켜짐·꺼짐 (gh 로그인 필요)
-make ci-off                          # 셋 다 끄기
+make ci-off                          # 모든 워크플로 끄기
 gh workflow enable project           # 프로젝트 루프만 다시 켜기 (부분 조정은 gh 로)
 ```
 
