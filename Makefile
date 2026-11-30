@@ -84,8 +84,8 @@ DEVKIT_COMMIT  := $(shell [ "$$(git -C $(call shell_quote,$(CURDIR)) rev-parse -
 # `make adopt` inputs, honoured ONLY from the command line: NAME and DESC are
 # ordinary environment variables (WSL exports NAME=<hostname>) and make imports
 # the environment, so an inherited value would silently adopt the wrong name.
-ADOPT_NAME := $(if $(filter command line,$(origin NAME)),$(NAME),)
-ADOPT_DESC := $(if $(filter command line,$(origin DESC)),$(DESC),)
+ADOPT_NAME := $(if $(filter command line,$(origin NAME)),$(value NAME),)
+ADOPT_DESC := $(if $(filter command line,$(origin DESC)),$(value DESC),)
 
 HOST_WORKSPACE_PATH ?= $(CURDIR)
 WORKSPACE_PATH      ?= /workspace
@@ -128,6 +128,7 @@ DETECTED_ENV_FRESH := $(shell [ -f "$(DETECTED_ENV_FILE)" ] \
 	&& [ ! .env -nt "$(DETECTED_ENV_FILE)" ] \
 	&& [ ! .env.example -nt "$(DETECTED_ENV_FILE)" ] \
 	&& [ ! scripts/check_env.sh -nt "$(DETECTED_ENV_FILE)" ] \
+	&& [ ! scripts/util_apt_helper.sh -nt "$(DETECTED_ENV_FILE)" ] \
 	&& [ ! config/util_paths.sh -nt "$(DETECTED_ENV_FILE)" ] \
 	&& grep -qxF 'HOST_WORKSPACE_PATH := $(CURDIR)' "$(DETECTED_ENV_FILE)" \
 	&& ! grep -q '^DEVKIT_DETECT_INCOMPLETE :=' "$(DETECTED_ENV_FILE)" \
@@ -183,7 +184,7 @@ ifneq ($(NEEDS_DETECTOR),)
 TARGETARCH ?= $(HOST_ARCH)
 endif
 
-COMPOSE := docker compose -f docker-compose.dev.yml
+COMPOSE := docker compose -f compose.yaml
 SERVICE_PREFIX := $(if $(filter ros,$(ENV)),ros,basic)
 # Every GPU variant of the selected ENV. Naming them explicitly keeps stop/down
 # scoped to this ENV without paying for hardware detection: whichever variant is
@@ -308,113 +309,16 @@ h: help
 ## @target setup : Initialize .env and host prerequisites
 setup:
 	$(call GUARD_HOST_ONLY)
-	@# Per-user project name on FRESH setup only: on a shared host everyone
-	@# using the stock 'myproject' would own each other's containers/volumes.
-	@# Never rewrite an existing .env — renaming the project would orphan the
-	@# volumes (including the built .venv) already created under the old name.
-	@# The username is sanitized to compose's [a-z0-9][a-z0-9_-]* rule (LDAP/AD
-	@# names like 'John.Doe' or 'LAB\user' would otherwise break every target).
-	@# Atomic: .env appears only via mv, fully rewritten — an interrupt can
-	@# never leave the un-scoped 'myproject' behind. The \r? tolerates CRLF.
-	@if [ ! -f .env ]; then \
-		U="$$(whoami 2>/dev/null || id -un 2>/dev/null || echo user)"; \
-		U="$$(printf '%s' "$$U" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')"; U="$${U%-}"; U="$${U:-user}"; \
-		awk -v u="$$U" '/^COMPOSE_PROJECT_NAME=myproject\r?$$/{print "COMPOSE_PROJECT_NAME=myproject-" u; next} {print}' \
-			.env.example > .env.tmp && mv .env.tmp .env; \
-		echo -e "  $(OK) Created .env (project: $$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env | tail -n 1))"; \
-	fi
+	@python3 scripts/host_workspace.py setup
 	@bash config/devkit_make_completion.bash --install
 	@$(MAKE) xauth
-	@# COMPOSE_PROJECT_NAME with the name .env now holds: make read the env
-	@# files BEFORE this recipe created .env, and the bare `export` then gave the
-	@# child the stale value, so setup's ide.compose.json named a different
-	@# compose project than a later standalone `make ide-config`.
-	@$(MAKE) ide-config COMPOSE_PROJECT_NAME="$$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env | tail -n 1)"
+	@# Re-read the project name after setup creates .env.
+	@$(MAKE) ide-config COMPOSE_PROJECT_NAME="$$(bash -c 'source config/util_paths.sh; devkit_env_value COMPOSE_PROJECT_NAME .env')"
 
 ## @target adopt : Make this checkout YOUR project (NAME=my-robot [DESC='...'])
-# The identity a fork owns, in one step: the Python package name, the compose
-# project name, and the two files only you can decide. Idempotent, and every
-# edit is a normal working-tree change you can review with `git diff`.
 adopt:
 	$(call GUARD_HOST_ONLY)
-	@if [ -z "$(ADOPT_NAME)" ]; then \
-		echo -e "  $(ERROR) Usage: make adopt NAME=my-robot [DESC='One line about it']" >&2; exit 2; \
-	fi
-	@# compose and PEP 508 both want [a-z0-9][a-z0-9_-]*; refuse rather than
-	@# silently mangle a name that would break `docker compose` later.
-	@printf '%s' "$(ADOPT_NAME)" | grep -qE '^[a-z0-9][a-z0-9_-]*$$' || { \
-		echo -e "  $(ERROR) NAME must match [a-z0-9][a-z0-9_-]* (got: '$(ADOPT_NAME)')" >&2; exit 2; }
-	@# .devcontainer/devcontainer.json is excluded: `make setup` rewrites it to
-	@# the host's own compose service (ide-config), so the documented order
-	@# setup → adopt refused on every host that is not the committed default.
-	@if [ -n "$$(git status --porcelain 2>/dev/null | grep -v ' .devcontainer/devcontainer.json$$')" ]; then \
-		echo -e "  $(ERROR) Working tree is not clean; commit or stash first." >&2; \
-		echo -e "  $(INFO) Adoption rewrites tracked files — keep the diff reviewable." >&2; exit 1; \
-	fi
-	@# Scoped to the [project] table: a bare `sed s/^name = /` also renamed the
-	@# [[tool.uv.index]] entries, and [tool.uv.sources] then pointed at indexes
-	@# that no longer existed. Atomic via mv, like setup's .env write.
-	@# The description is USER text: read it from the environment (never spliced
-	@# into the command) and escape it for a TOML basic string. A DESC carrying a
-	@# quote produced description = "Robot "A"" and adopt still reported success.
-	@awk ' \
-		BEGIN { n = ENVIRON["ADOPT_NAME"]; d = ENVIRON["ADOPT_DESC"]; \
-		        gsub(/\\/, "\\\\", d); gsub(/"/, "\\\"", d) } \
-		/^\[/            { inproj = ($$0 == "[project]") } \
-		inproj && /^name = /                  { print "name = \"" n "\""; next } \
-		inproj && d != "" && /^description = / { print "description = \"" d "\""; next } \
-		{ print }' src/pyproject.toml > src/pyproject.toml.tmp
-	@# Publish only what parses: a half-written identity file is worse than none.
-	@# tomllib is 3.11+ (22.04 ships 3.10, macOS CLT 3.9): an older interpreter
-	@# skips the check rather than reporting the file as broken TOML.
-	@python3 -c 'import sys; exec("try:\n    import tomllib\nexcept ImportError:\n    sys.exit(0)"); tomllib.load(open(sys.argv[1],"rb"))' src/pyproject.toml.tmp \
-		|| { rm -f src/pyproject.toml.tmp; \
-		     echo -e "  $(ERROR) The generated src/pyproject.toml is not valid TOML; nothing was changed." >&2; exit 1; }
-	@mv src/pyproject.toml.tmp src/pyproject.toml
-	@# The lock records the project's own name, and `uv sync --locked` (every
-	@# production build) refuses a lock that names another project. Rewriting
-	@# the one virtual entry is what a relock would do to it; the resolution
-	@# itself does not depend on the name.
-	@if [ -f src/uv.lock ]; then \
-		awk -v n="$(ADOPT_NAME)" ' \
-			/^\[\[package\]\]$$/ { flush(); block = $$0 "\n"; inblock = 1; next } \
-			inblock { block = block $$0 "\n"; if ($$0 ~ /^source = \{ virtual/) virtual = 1; next } \
-			{ flush(); print } \
-			END { flush() } \
-			function flush() { \
-				if (!inblock) return; \
-				if (virtual) sub(/\nname = "[^"]*"\n/, "\nname = \"" n "\"\n", block); \
-				printf "%s", block; block = ""; inblock = 0; virtual = 0; \
-			}' src/uv.lock > src/uv.lock.tmp && mv src/uv.lock.tmp src/uv.lock; \
-	fi
-	@# Renaming the project makes every container and named volume created under
-	@# the old name unreachable — `make status` shows nothing running while they
-	@# are, and clean-all cannot see them either. setup refuses for this reason;
-	@# adopt says it and asks.
-	@OLD="$$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env 2>/dev/null | tail -n 1)"; \
-	if [ -n "$$OLD" ] && [ "$$OLD" != "$(ADOPT_NAME)" ]; then \
-		LEFT="$$(docker ps -aq --filter "label=com.docker.compose.project=$$OLD" 2>/dev/null | wc -l)"; \
-		VOLS="$$(docker volume ls -q --filter "label=com.docker.compose.project=$$OLD" 2>/dev/null | wc -l)"; \
-		if [ "$$LEFT" -gt 0 ] || [ "$$VOLS" -gt 0 ]; then \
-			echo -e "  $(WARN) '$$OLD' still owns $$LEFT container(s) and $$VOLS volume(s), including the built venv." >&2; \
-			echo -e "  $(INFO) They become unreachable under the new name. Run 'make clean-all' first, or re-run with FORCE=1." >&2; \
-			bash -c 'source config/util_paths.sh >/dev/null 2>&1; devkit_is_true "$$1"' _ "$(FORCE)" || exit 1; \
-		fi; \
-	fi
-	@if [ -f .env ]; then \
-		sed 's/^COMPOSE_PROJECT_NAME=.*/COMPOSE_PROJECT_NAME=$(ADOPT_NAME)/' .env > .env.tmp && mv .env.tmp .env; \
-	fi
-	@# Whatever name it carries now, not the literal 'myproject': a second adopt
-	@# left the committed default pointing at the first adoption.
-	@sed 's/^COMPOSE_PROJECT_NAME=.*/COMPOSE_PROJECT_NAME=$(ADOPT_NAME)/' .env.example > .env.example.tmp && mv .env.example.tmp .env.example
-	@echo -e "  $(OK) Adopted as '$(ADOPT_NAME)': src/pyproject.toml, .env.example$$([ -f .env ] && printf ', .env')"
-	@echo -e "  $(INFO) Run mksync in the container and commit the updated src/uv.lock."
-	@echo -e "  $(INFO) Two files are yours to decide — DevKit cannot guess them:"
-	@echo -e "  $(INFO)   README.md   this front page still describes DevKit"
-	@echo -e "  $(INFO)   LICENSE     MIT-0 lets you relicense (docs/DEVELOPMENT.md)"
-	@echo -e "  $(INFO) The kit's own guides stay in docs/ — keep or delete them."
-	@echo -e "  $(INFO) The rest of the checklist: docs/GETTING_STARTED.md"
-	@echo -e "  $(INFO) Review with: git diff"
+	@python3 scripts/host_workspace.py adopt "$(if $(call is_true,$(FORCE)),yes)"
 
 ## @target status : Diagnose project and container status
 status:
@@ -458,8 +362,7 @@ check:
 	fi
 	@# HAS_NVIDIA reaches preflight through make's export: the "GPU but no
 	@# NVIDIA runtime" notice lives there, next to the GPU_MODE=nvidia refusal.
-	@bash scripts/check_preflight.sh
-	@if [ "$(IS_WSL)" = "true" ]; then bash scripts/check_wsl.sh; fi
+	@IS_WSL=$(IS_WSL) bash scripts/check_preflight.sh --check
 
 ## @target xauth : Refresh X11 GUI authentication
 xauth:
@@ -498,11 +401,11 @@ xauth:
 		done; \
 	fi
 
-## @target verify : Run fast repository validation checks
+## @target verify : Run repository checks (CHECKS=hpc runs one section)
 verify:
 	$(call GUARD_HOST_ONLY)
 	@echo -e "\n$(BCYAN)[Repository Validation]$(NC)"
-	@bash scripts/verify_repo.sh
+	@bash scripts/verify_repo.sh $(if $(filter command line,$(origin CHECKS)),--section $(call shell_quote,$(CHECKS)))
 
 # CI_STATE: read the GitHub Actions switch ONCE into CI_LIST (gh's table) and
 # CI_SUMMARY (one line). The truth lives on GitHub, never in a local file.
@@ -805,16 +708,21 @@ down:
 	$(COMPOSE) --profile "*" down --remove-orphans $(ENV_SERVICES)
 	@echo -e "  $(OK) Removed $(ENV) containers (other ENV untouched)."
 
+guard_workspace_outputs = if [ -L install ]; then \
+    echo -e "  $(ERROR) install/ is a symlink. Unlink it before cleaning."; exit 1; fi
+running_containers = docker ps -q --filter $(call shell_quote,label=com.docker.compose.project=$(COMPOSE_PROJECT_NAME)) 2>/dev/null | wc -l
+
 ## @target clean : Delete build and install output directories
 clean:
 	$(call GUARD_HOST_ONLY)
+	@$(guard_workspace_outputs)
 	@# The same guard clean-cache has, for the same reason: build/ and install/
 	@# are the live container's mount points. Removing them from the host left
 	@# the container writing into an unreachable path, and the next start
 	@# remounted the volume over it — a build that reported success and a
 	@# binary that was the pre-clean one.
 	@if [ -z "$(ROS_INSTALL_VOL)$(DEV_INSTALL_VOL)" ]; then \
-		RUNNING=$$(docker ps -q --filter "label=com.docker.compose.project=$(COMPOSE_PROJECT_NAME)" 2>/dev/null | wc -l); \
+		RUNNING=$$( $(running_containers) ); \
 		if [ "$$RUNNING" -gt 0 ]; then \
 			echo -e "  $(ERROR) $$RUNNING container(s) still running with build/ and install/ mounted."; \
 			echo -e "  $(INFO) Deleting them now splits the workspace in two: the container keeps writing"; \
@@ -869,7 +777,7 @@ clean:
 ## @target clean-cache : Wipe .docker_cache (host detection cache & placeholders)
 clean-cache:
 	$(call GUARD_HOST_ONLY)
-	@RUNNING=$$(docker ps -q --filter "label=com.docker.compose.project=$(COMPOSE_PROJECT_NAME)" 2>/dev/null | wc -l); \
+	@RUNNING=$$( $(running_containers) ); \
 	if [ "$$RUNNING" -gt 0 ]; then \
 		echo -e "  $(ERROR) $$RUNNING container(s) still running with .docker_cache bind-mounted."; \
 		echo -e "  $(INFO) Deleting it now makes Docker re-create the mount source as root,"; \
@@ -880,17 +788,18 @@ clean-cache:
 	@# Guards run on the RESOLVED path: '<ws>/cache/../../<ws>' carries the word
 	@# 'cache' and used to pass, aiming this rm -rf at the workspace itself; so
 	@# did a parent directory of the workspace. Anything containing it is refused.
-	@CACHE_DIR="$(or $(DOCKER_DEV_CACHE_DIR),.docker_cache)"; \
+	@CACHE_DIR=$(call shell_quote,$(or $(DOCKER_DEV_CACHE_DIR),.docker_cache)); \
 	if [ "$$CACHE_DIR" != .docker_cache ]; then \
 		case "$$CACHE_DIR" in \
 			/*) ;; \
 			*)  echo -e "  $(ERROR) DOCKER_DEV_CACHE_DIR must be an absolute path (got: $$CACHE_DIR)"; exit 1 ;; \
 		esac; \
-		REAL_CACHE="$$(bash -c 'source config/util_paths.sh >/dev/null 2>&1; devkit_resolve_path "$$1"' _ "$$CACHE_DIR")"; \
-		REAL_WS="$$(bash -c 'source config/util_paths.sh >/dev/null 2>&1; devkit_resolve_path "$$1"' _ "$(HOST_WORKSPACE_PATH)")"; \
-		case "$$REAL_WS/" in \
-			"$${REAL_CACHE%/}/"*) echo -e "  $(ERROR) '$$CACHE_DIR' resolves to '$$REAL_CACHE', which contains this workspace; refusing to delete it."; exit 1 ;; \
-		esac; \
+		REAL_CACHE="$$(bash -c 'source config/util_paths.sh >/dev/null 2>&1; devkit_resolve_path "$$1"' _ "$$CACHE_DIR")" || exit 1; \
+		REAL_WS="$$(bash -c 'source config/util_paths.sh >/dev/null 2>&1; devkit_resolve_path "$$1"' _ $(call shell_quote,$(HOST_WORKSPACE_PATH)))" || exit 1; \
+		for protected in "$$REAL_WS" "$$(pwd -P)"; do \
+			case "$$protected/" in "$${REAL_CACHE%/}/"*) \
+				echo -e "  $(ERROR) '$$CACHE_DIR' contains a project workspace; refusing to delete it."; exit 1 ;; esac; \
+		done; \
 		case "$$REAL_CACHE" in \
 			*cache*) ;; \
 			*)  if ! bash -c 'source config/util_paths.sh >/dev/null 2>&1; devkit_is_true "$$1"' _ "$$FORCE"; then \
@@ -899,6 +808,20 @@ clean-cache:
 				fi ;; \
 		esac; \
 		CACHE_DIR="$$REAL_CACHE"; \
+	fi; \
+	CONTAINERS="$$(docker ps -q 2>/dev/null)" || CONTAINERS=; \
+	if [ -n "$$CONTAINERS" ]; then \
+		MOUNTS="$$(docker inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' $$CONTAINERS)" || exit 1; \
+		LOCAL_CACHE="$$(pwd -P)/.docker_cache"; \
+		CACHE_PATH=$${REAL_CACHE:-$$LOCAL_CACHE}; \
+		while IFS= read -r mounted; do \
+			[ -n "$$mounted" ] || continue; \
+			for cache_root in "$$CACHE_PATH" "$$LOCAL_CACHE"; do \
+				if [[ "$$mounted/" == "$$cache_root/"* || "$$cache_root/" == "$${mounted%/}/"* ]]; then \
+					echo -e "  $(ERROR) A running container mounts '$$mounted'; refusing to delete '$$cache_root'."; exit 1; \
+				fi; \
+			done; \
+		done <<< "$$MOUNTS"; \
 	fi; \
 	if ! rm -rf "$$CACHE_DIR" .docker_cache 2>/dev/null; then \
 		echo -e "  $(ERROR) $$CACHE_DIR contains root-owned entries and cannot be removed."; \
@@ -914,6 +837,7 @@ clean-cache:
 clean-all: KEEP_VENV := $(if $(call is_true,$(KEEP_VENV)),1,0)
 clean-all:
 	$(call GUARD_HOST_ONLY)
+	@$(guard_workspace_outputs)
 	$(call CONFIRM,This removes EVERY ENV of '$(COMPOSE_PROJECT_NAME)' — ros and dev alike: containers, all six named volumes (build/install/log), compose-built images, host build artifacts and baked SIF/OCI artifacts$(if $(filter 0,$(KEEP_VENV)), — including install/.venv))
 	@# Containers BEFORE the host artifacts, because `clean` refuses while one
 	@# is running (build/ and install/ are its mount points). Cleaning first
@@ -922,9 +846,9 @@ clean-all:
 	@# --rmi local drops the images compose built for THIS project only; other
 	@# projects' images on the host are never touched.
 	@if [ "$(KEEP_VENV)" = "1" ]; then \
-		$(COMPOSE) --profile "*" down --remove-orphans --rmi local; \
+		$(COMPOSE) --profile "*" down --remove-orphans --rmi local || exit $$?; \
 		for v in $$(docker volume ls -q --filter "label=com.docker.compose.project=$(COMPOSE_PROJECT_NAME)" 2>/dev/null); do \
-			case "$$v" in *install*) echo -e "  $(INFO) Kept volume $$v (holds the virtualenv)." ;; \
+			case "$$v" in *_ros_install_data|*_dev_install_data) echo -e "  $(INFO) Kept volume $$v (holds the virtualenv)." ;; \
 			                      *) docker volume rm "$$v" >/dev/null 2>&1 || true ;; esac; \
 		done; \
 	else \
@@ -938,7 +862,11 @@ clean-all:
 	@# The bake artifacts live in the workspace root and DEVELOPMENT.md calls
 	@# this a full reset; leaving a 100 MB *.oci.tar behind is not one. The
 	@# image `bake-prod` tags locally goes with them.
-	@BAKED=$$(ls -1 *-prod*.sif *-dev*.sif *.oci.tar *.oci.tar.provenance *.sif.provenance *.sif.sha256 2>/dev/null || true); 	if [ -n "$$BAKED" ]; then 		rm -f $$BAKED && echo -e "  $(OK) Removed baked artifacts: $$(echo $$BAKED | tr '\n' ' ')"; 	fi
+	@for artifact in ./*-prod*.sif ./*-dev*.sif ./*.oci.tar ./*.oci.tar.provenance ./*.oci.tar.sha256 ./*.sif.provenance ./*.sif.sha256; do \
+		[ -f "$$artifact" ] || continue; \
+		rm -f "$$artifact" || exit 1; \
+		echo -e "  $(OK) Removed baked artifact: $$artifact"; \
+	done
 	@for img in $$(docker images -q "$(COMPOSE_PROJECT_NAME)_*_prod" 2>/dev/null); do 		docker rmi -f "$$img" >/dev/null 2>&1 || true; 	done
 	@echo -e "  $(OK) Full project reset complete (containers, volumes, cache & baked artifacts)."
 

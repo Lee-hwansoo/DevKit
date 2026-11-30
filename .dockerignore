@@ -8,6 +8,7 @@
 .agents/
 .codex/
 .claude/
+.serena/
 
 # Git
 .git/
@@ -33,6 +34,8 @@ src/thirdparty/*
 **/log/
 **/logs/
 **/.docker_cache/
+**/.devkit-workspace.*
+**/.devkit-bake.*/
 **/__pycache__/
 **/*.pyc
 **/.venv/
@@ -83,6 +86,8 @@ _build/
 *.tar.xz
 *.sif.sha256
 *.sif.provenance
+*.oci.tar.sha256
+*.oci.tar.provenance
 
 # Markdown is NOT excluded: `make bake-dev` copies the whole tree into the
 # snapshot image, and a workspace without its README is a worse artifact.

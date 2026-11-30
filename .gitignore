@@ -32,6 +32,7 @@ env/
 .claude/
 .codex/
 .agents/
+.serena/
 
 # --- C++ Build ---------------------------------------
 *.o
@@ -50,10 +51,13 @@ compile_commands.json
 .env.local
 .env.*.local
 .docker_cache/
+.devkit-workspace.*
+.devkit-bake.*/
 *.oci.tar
 *.sif.sha256
 *.sif.provenance
 *.oci.tar.provenance
+*.oci.tar.sha256
 *.sif
 
 # --- IDE ---------------------------------------------

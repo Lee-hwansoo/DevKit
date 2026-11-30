@@ -1,7 +1,7 @@
 #!/bin/bash
 # =============================================================================
 # scripts/check_env.sh — host detection (Linux, macOS, WSL2, GPU, display) as
-# key=value output. Every key here is consumed by docker-compose*.yml, and
+# key=value output. Every key here is consumed by compose.yaml, and
 # check [host-detect-contract] asserts none goes missing.
 # =============================================================================
 set -euo pipefail
@@ -86,7 +86,7 @@ if [ "$IS_MACOS" = "false" ]; then
         # with "unknown runtime". An unreachable daemon is unknown, not false:
         # caching false here sent every later run to the iGPU profile in silence.
         if command -v docker >/dev/null 2>&1; then
-            if docker_runtimes="$(devkit_timeout 10 docker info --format '{{range $r, $_ := .Runtimes}}{{$r}} {{end}}' 2>/dev/null)"; then
+            if docker_runtimes="$(devkit_docker_runtimes)"; then
                 case " $docker_runtimes " in *" nvidia "*) HAS_TOOLKIT="true" ;; esac
             else
                 # Do NOT fail: `make check`/`status`/`setup` are what a user runs
@@ -109,17 +109,10 @@ if [ "$IS_MACOS" = "false" ]; then
 fi
 
 # 3. Path, User & Cache Setup
-# Two layers, in the order make reads them: the local .env wins, .env.example
-# carries the committed project answer. This is the ONLY place they are
-# resolved — the cache written here is what every later stage reads, so a second
-# resolution point could only ever disagree with it.
-DEVKIT_ENV_FILE="${DEVKIT_ENV_FILE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.env}"
+DETECTOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEVKIT_ENV_FILE="${DEVKIT_ENV_FILE:-${DETECTOR_DIR%/*}/.env}"
 DEVKIT_ENV_DEFAULTS="${DEVKIT_ENV_DEFAULTS:-${DEVKIT_ENV_FILE}.example}"
-env_setting() {
-    local value; value="$(devkit_env_value "$1" "$DEVKIT_ENV_FILE")"
-    [ -n "$value" ] || value="$(devkit_env_value "$1" "$DEVKIT_ENV_DEFAULTS")"
-    printf '%s' "$value"
-}
+env_setting() { devkit_env_setting "$1" "$DEVKIT_ENV_FILE" "$DEVKIT_ENV_DEFAULTS"; }
 # Advertised in .env.example: a fork can pin the host path the container mounts.
 HOST_WORKSPACE_PATH="${HOST_WORKSPACE_PATH:-$(env_setting HOST_WORKSPACE_PATH)}"
 HOST_WORKSPACE_PATH="${HOST_WORKSPACE_PATH:-$(pwd)}"
@@ -259,8 +252,8 @@ if [ -n "$HOST_WAYLAND_DISPLAY" ]; then
 fi
 [ -d "${HOST_XDG_RUNTIME_DIR:-}" ] || HOST_XDG_RUNTIME_DIR="$(placeholder xdg_runtime)"
 
-if [ -n "${HOST_X11_DIR:-$(env_setting HOST_X11_DIR)}" ]; then
-    HOST_X11_DIR="${HOST_X11_DIR:-$(env_setting HOST_X11_DIR)}"
+HOST_X11_DIR="${HOST_X11_DIR:-$(env_setting HOST_X11_DIR)}"
+if [ -n "$HOST_X11_DIR" ]; then
     [ -d "$HOST_X11_DIR" ] || { log_error "HOST_X11_DIR=${HOST_X11_DIR} is not a directory (set in .env or the environment)." >&2; exit 1; }
 elif [ -d /tmp/.X11-unix ]; then
     HOST_X11_DIR="/tmp/.X11-unix"
@@ -305,16 +298,14 @@ ROS_DISTRO="${ROS_DISTRO:-$(env_setting ROS_DISTRO)}"
 BASE_IMAGE="${BASE_IMAGE:-$(env_setting BASE_IMAGE)}"
 UV_PYTHON="${UV_PYTHON:-$(env_setting UV_PYTHON)}"
 ROS_DISTRO="${ROS_DISTRO:-humble}"
-# One distro fixes BOTH the Ubuntu release and its Python: apt installs rclpy and
-# rospy into the SYSTEM interpreter, so a venv on any other version imports
-# neither. Derived together — pinning BASE_IMAGE by digest must not silently
-# leave the interpreter behind.
-case "$ROS_DISTRO" in
-    noetic|foxy)          distro_base="ubuntu:20.04"; distro_python="3.8"  ;;
-    jazzy|kilted|rolling) distro_base="ubuntu:24.04"; distro_python="3.12" ;;
-    humble|iron)          distro_base="ubuntu:22.04"; distro_python="3.10" ;;
-    *)                    distro_base="";             distro_python=""     ;;
-esac
+distro_base="" distro_python=""
+if platform="$(bash "${DETECTOR_DIR}/util_apt_helper.sh" ros-platform "$ROS_DISTRO")"; then
+    read -r base_alias ubuntu_release distro_python _family <<< "$platform"
+    distro_base="ubuntu:${ubuntu_release}"
+else
+    lookup_status=$?
+    [ "$lookup_status" -eq 2 ] || exit "$lookup_status"
+fi
 # An explicit BASE_IMAGE takes a pairing DevKit does not know: then the
 # interpreter cannot be derived either, and defaulting it silently to 3.10
 # installed a venv that imports neither rclpy nor rospy.
@@ -325,8 +316,8 @@ fi
 if [ -z "${BASE_IMAGE:-}" ]; then
     [ -n "$distro_base" ] || {
         log_error "Unsupported ROS_DISTRO '${ROS_DISTRO}'. Each distro is bound to one Ubuntu release:"
-        log_detail "20.04: noetic, foxy | 22.04: humble, iron | 24.04: jazzy, kilted, rolling" >&2
-        log_detail "Set BASE_IMAGE yourself to build against a pairing DevKit does not know." >&2
+        log_detail "See the ROS support table in README.md." >&2
+        log_detail "Set BASE_IMAGE and UV_PYTHON to use an explicit pairing." >&2
         exit 2; }
     BASE_IMAGE="$distro_base"
 fi
@@ -336,21 +327,10 @@ UV_PYTHON="${UV_PYTHON:-${distro_python:-3.10}}"
 # a .env written before ROS_DISTRO changed pins the OLD pairing and nothing says
 # so until apt fails deep in the build. Say it here, once, and keep going.
 if [ -n "$distro_base" ]; then
-    # By RELEASE, not substring: 'ubuntu:jammy' IS 22.04 and warned falsely,
-    # while 'ubuntu:22.04-something-else' passed on the number alone.
-    case "${distro_base#ubuntu:}" in
-        20.04) base_alias=focal ;; 22.04) base_alias=jammy ;; 24.04) base_alias=noble ;;
-        *)     base_alias="" ;;
-    esac
     base_ok=false
     case "$BASE_IMAGE" in
-        "$distro_base"|"$distro_base"@*|"$distro_base"-*) base_ok=true ;;
+        "$distro_base"|"$distro_base"@*|"$distro_base"-*|ubuntu:"$base_alias"|ubuntu:"$base_alias"@*|ubuntu:"$base_alias"-*) base_ok=true ;;
     esac
-    if [ -n "$base_alias" ]; then
-        case "$BASE_IMAGE" in
-            ubuntu:"$base_alias"|ubuntu:"$base_alias"@*|ubuntu:"$base_alias"-*) base_ok=true ;;
-        esac
-    fi
     if [ "$base_ok" != true ]; then
         log_warn "ROS_DISTRO=${ROS_DISTRO} expects ${distro_base}, but BASE_IMAGE is '${BASE_IMAGE}'." >&2
         log_detail "Comment BASE_IMAGE out in .env to follow ROS_DISTRO, or ignore this if the pin is deliberate." >&2
@@ -361,7 +341,7 @@ if [ -n "$distro_base" ]; then
 fi
 
 # 7. Output key-value pairs
-# NOTE: every key below is consumed by docker-compose*.yml. Keep this list and
+# NOTE: every key below is consumed by compose.yaml. Keep this list and
 #       scripts/verify_repo.sh check [host-detect-contract] in sync when adding a compose variable.
 emit_env "ROS_DISTRO" "$ROS_DISTRO"
 emit_env "BASE_IMAGE" "$BASE_IMAGE"

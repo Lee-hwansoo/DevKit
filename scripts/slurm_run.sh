@@ -34,28 +34,45 @@ LOG_PREFIX="[SLURM Job ${SLURM_JOB_ID:-local}]"
 SIF_IMAGE="$1"; shift
 [ -f "$SIF_IMAGE" ] || { log_error "SIF artifact not found: $SIF_IMAGE"; exit 1; }
 
-if [ $# -eq 1 ]; then CMD=( bash -c "$1" )
-elif [ $# -gt 1 ]; then CMD=( "$@" )
-elif [ -n "${RUN_ARGS:-${ROS_LAUNCH_COMMAND:-${APP_COMMAND:-}}}" ]; then CMD=( bash -c "${RUN_ARGS:-${ROS_LAUNCH_COMMAND:-$APP_COMMAND}}" )
-else log_error 'No job command. Pass RUN_ARGS or APP_COMMAND.'; exit 2; fi
+expected_hash=""
+if [ "${1:-}" = --sha256 ]; then
+    if ! [[ "${2:-}" =~ ^[0-9a-f]{64}$ ]]; then
+        log_error '--sha256 needs a 64-digit hexadecimal digest.'
+        exit 2
+    fi
+    expected_hash="$2"
+    shift 2
+fi
+
+if [ "${1:-}" = -- ]; then
+    shift
+    [ $# -gt 0 ] || { log_error 'No job command after --.'; exit 2; }
+elif [ $# -eq 1 ]; then
+    set -- bash -c "$1"
+elif [ $# -eq 0 ]; then
+    command="${RUN_ARGS:-${ROS_LAUNCH_COMMAND:-${APP_COMMAND:-}}}"
+    [ -n "$command" ] || { log_error 'No job command. Pass RUN_ARGS or APP_COMMAND.'; exit 2; }
+    set -- bash -c "$command"
+fi
 
 RUNTIME="$(sif_runtime)"
 sif_forward_env
 sif_gpu_flags
 sif_data_binds
-read -r -a ENTRY <<< "$(sif_entry_args "$RUNTIME" "$SIF_IMAGE")"
-[ "${#ENTRY[@]}" -gt 0 ] || { log_error 'Image has no DevKit entrypoint.'; exit 1; }
+sif_record_run "$SIF_IMAGE" "$expected_hash"
+entry_args="$(sif_entry_args "$RUNTIME" "$SIF_IMAGE")" || { JOB_RC=$?; sif_record_exit "$JOB_RC"; exit "$JOB_RC"; }
+read -r -a ENTRY <<< "$entry_args"
 log_info "Image: $SIF_IMAGE"
 log_detail "Tasks: ${SLURM_NTASKS:-1}; CPUs/task: ${SLURM_CPUS_PER_TASK:-8}"
 
 JOB_CMD=( "$RUNTIME" exec --containall --cleanenv \
     ${GPU_FLAGS[@]+"${GPU_FLAGS[@]}"} ${BIND_OPTS[@]+"${BIND_OPTS[@]}"} \
-    "$SIF_IMAGE" "${ENTRY[@]}" "${CMD[@]}" )
+    "$SIF_IMAGE" "${ENTRY[@]}" "$@" )
 
 # srun creates one process per requested task. MPI/DDP policy belongs to the app.
 LAUNCH=()
 if [ -n "${SLURM_JOB_ID:-}" ]; then
-    command -v srun >/dev/null || { log_error 'srun is required inside a SLURM allocation.'; exit 1; }
+    command -v srun >/dev/null || { log_error 'srun is required inside a SLURM allocation.'; sif_record_exit 1; exit 1; }
     # SLURM assigns the devices PER TASK, so the list this script saw is the
     # job-wide one. Re-read it inside the task — forwarding the outer value gave
     # every task the full list and two tasks then fought over device 0.
@@ -68,7 +85,6 @@ if [ -n "${SLURM_JOB_ID:-}" ]; then
         fi
         exec "$@"' devkit-task )
 fi
-sif_record_run "$SIF_IMAGE"
 JOB_RC=0
 sif_run_and_record ${LAUNCH[@]+"${LAUNCH[@]}"} "${JOB_CMD[@]}" || JOB_RC=$?
 exit "$JOB_RC"

@@ -29,7 +29,9 @@ graph LR
 > `sbatch` 는 `slurm_run.sh` 를 자신의 스풀로 복사하지만, 그 스크립트가 `$DEVKIT_REPO_ROOT/config/util_paths.sh`
 > 를 **소스**합니다. `$HOME` 이나 공유 `/scratch` 는 되지만 노드-로컬 디스크(`/tmp`, 노드 전용 NVMe)는 안 됩니다 —
 > 절대경로인지 여부와는 무관하며, 컴퓨트 노드에서 **보이는지**가 조건입니다. 같은 경로가 노드마다 다른 내용을
-> 가리키는 경우가 가장 위험하므로, 컴퓨트 노드가 다른 경로로 본다면 `DEVKIT_REPO_ROOT` 로 그 경로를 지정하십시오.
+> 가리키는 경우가 가장 위험하므로, 컴퓨트 노드가 다른 경로로 본다면 `DEVKIT_REPO_ROOT`에 계산 노드의 절대경로를 지정합니다.
+> 이 경로는 배치 작업 디렉터리와 기본 로그 경로에도 적용됩니다. 체크아웃 안의 SIF 경로는 같은 방식으로 변환됩니다.
+> 체크아웃 외부 SIF는 로그인 노드와 계산 노드 모두에서 같은 절대경로로 접근할 수 있어야 합니다.
 > `SLURM_RUN_ROOT` 를 지정하지 않으면 실행 기록이 `<레포>/logs` 로 가므로 **쓰기 권한**도 필요합니다.
 
 ---
@@ -72,10 +74,12 @@ graph TD
 
 ### Step 1. 로컬 PC에서 프로덕션 SIF 이미지 굽기 (Bake)
 
-로컬 개발 PC에서 개발 및 테스트가 완료되면, 운영 서버로 전송할 SIF 단일 이미지 파일을 생성합니다.
+로컬 개발 PC에서 SIF와 검증 파일을 생성합니다. SLURM 작업이 대기하거나 실행 중인 동안에는
+같은 경로의 아티팩트를 덮어쓰지 않도록 빌드마다 새 파일명을 사용합니다.
 
 ```bash
-make bake-prod ENV=ros        # 또는 ENV=dev — 결과: <프로젝트>-<환경>-prod-<아키텍처>.sif (예: myproject-ros-prod-amd64.sif)
+artifact="myproject-ros-prod-amd64-$(date -u +%Y%m%dT%H%M%SZ).sif"
+make bake-prod ENV=ros SIF_FILE="$PWD/$artifact"
 ```
 
 굽기 옵션(`PROD_FULL_CUDA`, `SOURCE_DATE_EPOCH`, 소스 비유출 스위치)과 Apple Silicon 에서 x86 아카이브를 만드는
@@ -86,18 +90,18 @@ make bake-prod ENV=ros        # 또는 ENV=dev — 결과: <프로젝트>-<환�
 
 ### Step 2. 원격 서버 전용 이미지 디렉토리로 SIF 전송 (Transfer)
 
-`scp` 또는 `rsync`를 이용하여 생성된 `.sif` 파일을 **원격 서버의 레포 외부 경로(예: `~/images/` 또는 `/scratch/user/images/`)**로 전송합니다.
+SIF, 체크섬, 출처 파일을 원격 서버의 이미지 디렉터리로 함께 전송합니다.
 
 ```bash
-# SIF 이미지를 원격 서버의 외부 이미지 스토리지 경로로 전송
-scp myproject-ros-prod-amd64.sif user@hpc.your-domain.com:/scratch/user/images/
+scp "$artifact" "$artifact.sha256" "$artifact.provenance" user@hpc.your-domain.com:/scratch/user/images/
 ```
 
 ---
 
 ### Step 3. 원격 서버 레포 위치에서 대화형/단독 실행 (Execution)
 
-원격 서버의 **레포지토리 디렉토리(`~/projects/DevKit`)로 이동**한 후, `SIF_FILE` 경로 변수를 지정하여 실행합니다.
+원격 서버에서 이미지 디렉터리로 이동해 `sha256sum --check <아티팩트>.sif.sha256`으로 전송 결과를 확인합니다.
+이후 레포지토리 디렉터리에서 전송한 아티팩트의 절대경로를 `SIF_FILE`로 지정합니다.
 
 > **프로덕션 SIF 에는 `install/` 만 들어갑니다.** `src/` 는 복사되지 않으므로 `python3 train.py`
 > 같은 소스 파일 경로는 열리지 않습니다. `colcon build` 가 `install/bin` 에 넣은 실행 파일
@@ -202,7 +206,7 @@ tail -f logs/*_12345.out
 | **`DEVKIT_SLURM_EXTRA_ARGS`** | *(없음)* | 위 목록에 없는 임의의 `sbatch` 플래그를 그대로 통과 (예: `--account=lab --qos=high --exclusive`) |
 | **`SLURM_DATA_ROOT`** / **`CONTAINER_DATA_ROOT`** | *(없음)* / `/workspace/data` | 읽기 전용 데이터셋 바인드: 호스트 경로 → 컨테이너 마운트 지점 |
 | **`SLURM_RUN_ROOT`** / **`CONTAINER_RUN_ROOT`** | *(없음)* / `/runs` | 쓰기 가능 산출물 바인드: 호스트 경로 → 컨테이너 마운트 지점 |
-| **`DEVKIT_VERIFY_SIF_HASH`** | `0` | `1` 이면 실행 기록을 열 때 SIF 를 다시 해싱해 신원을 확인합니다(수 GB 아티팩트는 수십 초). 기본값은 `bake` 가 남긴 `.sha256` 사이드카와 크기를 신뢰합니다 |
+| **`DEVKIT_VERIFY_SIF_HASH`** | `0` | `1`이면 로컬 실행 또는 제출 전에 현재 SIF를 해싱해 `.sha256`과 대조합니다. 파일이 없거나 해시가 다르면 실행을 중단합니다. SLURM 작업은 이 설정과 관계없이 계산 노드에서 제출 시점의 해시를 확인합니다. |
 
 > **기본값의 출처**: 위 기본값은 모두 `scripts/slurm_run.sh` 상단의 `#SBATCH` 지시자입니다. 클러스터 표준값을 고정하려면
 > 환경변수 대신 그 파일을 수정하세요.

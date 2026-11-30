@@ -17,6 +17,7 @@ ENV_NAME="${ENV:-ros}"
 APP_CMD=""
 # Set by `--`: the command as ARGV, for a command bash -c cannot take.
 APP_ARGV=()
+COMMAND_ARGS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -45,6 +46,11 @@ sif_require_choice --env "$ENV_NAME" ros dev || exit 2
 # spelling, exported as-is), then the .env pair. It used to be split with the
 # Makefile, and a ROS_LAUNCH_COMMAND in .env silently beat every RUN_ARGS.
 APP_CMD="${APP_CMD:-${RUN_ARGS:-${ROS_LAUNCH_COMMAND:-${APP_COMMAND:-}}}}"
+if [ "${APP_ARGV[0]+set}" = set ]; then
+    COMMAND_ARGS=("${APP_ARGV[@]}")
+elif [ -n "$APP_CMD" ]; then
+    COMMAND_ARGS=(bash -c "$APP_CMD")
+fi
 
 # An explicit SIF_FILE is used as-is and MUST exist: substituting a stale local
 # artifact for a mistyped /scratch path runs the wrong image silently. The
@@ -72,7 +78,7 @@ if [ ! -f "$SIF_FILE" ]; then
     log_detail "Run 'make bake-${ARTIFACT_MODE} ENV=${ENV_NAME}' first, or point SIF_FILE at an existing artifact." >&2
     exit 1
 fi
-SIF_FILE="$(cd "$(dirname "$SIF_FILE")" && pwd)/$(basename "$SIF_FILE")"
+SIF_FILE="$(cd "$(dirname "$SIF_FILE")" && pwd -P)/$(basename "$SIF_FILE")"
 
 # Forward environment variables to Apptainer
 sif_forward_env
@@ -80,17 +86,21 @@ sif_forward_env
 # Dispatch to SLURM scheduler if requested
 if [ "$MODE" = "slurm" ]; then
     SLURM_SCRIPT="${WS_ROOT}/scripts/slurm_run.sh"
-    { [ -n "$APP_CMD" ] || [ "${#APP_ARGV[@]}" -gt 0 ]; } \
+    [ "${COMMAND_ARGS[0]+set}" = set ] \
         || { log_error 'No job command. Pass RUN_ARGS or APP_COMMAND.'; exit 2; }
     command -v sbatch >/dev/null || { log_error "sbatch not found. Use SIF_MODE=prod for local execution."; exit 1; }
-    export DEVKIT_REPO_ROOT="$WS_ROOT"
+    export DEVKIT_REPO_ROOT="${DEVKIT_REPO_ROOT:-$WS_ROOT}"
+    case "$DEVKIT_REPO_ROOT" in /*) ;; *) log_error 'DEVKIT_REPO_ROOT must be an absolute compute-node path.'; exit 2 ;; esac
+    sif_resolve_identity "$SIF_FILE" || exit 1
+    submit_image="$SIF_FILE"
+    case "$SIF_FILE" in "$WS_ROOT/"*) submit_image="${DEVKIT_REPO_ROOT%/}/${SIF_FILE#"$WS_ROOT/"}" ;; esac
     mkdir -p "$WS_ROOT/logs"
 
     # DEVKIT_SLURM_* → sbatch flags, which override slurm_run.sh's #SBATCH
     # defaults, so an unset knob keeps the script default. --chdir pins the cwd
     # so the relative #SBATCH log paths land in the workspace; --export=ALL
     # guards against sites that default to NONE and strip the ROS/DDS env.
-    SBATCH_OPTS=( "--chdir=${WS_ROOT}" "--export=ALL" )
+    SBATCH_OPTS=( "--chdir=${DEVKIT_REPO_ROOT}" "--export=ALL" )
     [ -n "${DEVKIT_SLURM_PARTITION:-}"     ] && SBATCH_OPTS+=( "--partition=${DEVKIT_SLURM_PARTITION}" )
     [ -n "${DEVKIT_SLURM_GRES:-}"          ] && SBATCH_OPTS+=( "--gres=${DEVKIT_SLURM_GRES}" )
     [ -n "${DEVKIT_SLURM_CPUS_PER_TASK:-}" ] && SBATCH_OPTS+=( "--cpus-per-task=${DEVKIT_SLURM_CPUS_PER_TASK}" )
@@ -110,26 +120,23 @@ if [ "$MODE" = "slurm" ]; then
     # shellcheck disable=SC2206
     [ -n "${DEVKIT_SLURM_EXTRA_ARGS:-}" ] && SBATCH_OPTS+=( ${DEVKIT_SLURM_EXTRA_ARGS} )
 
-    # Submit the shell command as one argument to preserve its quoting.
-    # ${arr[@]+...}: empty-array "${arr[@]}" is fatal under set -u in
-    # bash < 4.4 (RHEL 7/8 SLURM nodes).
+    # Retain the legacy single shell argument and the explicit argv forms.
+    set -- "$APP_CMD"
+    [ "${APP_ARGV[0]+set}" != set ] || set -- -- "${APP_ARGV[@]}"
     log_info "Submitting job (${SBATCH_OPTS[*]})..."
-    # slurm_run.sh already runs a multi-word argv directly, so `--` reaches the
-    # compute node as argv rather than through a shell.
-    if [ "${#APP_ARGV[@]}" -gt 0 ]; then
-        exec sbatch ${SBATCH_OPTS[@]+"${SBATCH_OPTS[@]}"} "$SLURM_SCRIPT" "$SIF_FILE" "${APP_ARGV[@]}"
-    fi
-    exec sbatch ${SBATCH_OPTS[@]+"${SBATCH_OPTS[@]}"} "$SLURM_SCRIPT" "$SIF_FILE" ${APP_CMD:+"$APP_CMD"}
+    exec sbatch ${SBATCH_OPTS[@]+"${SBATCH_OPTS[@]}"} "$SLURM_SCRIPT" "$submit_image" --sha256 "$SIF_DIGEST" "$@"
 fi
 
 # Build Apptainer bind mounts & options
 RUNTIME="$(sif_runtime)" || exit 1
 sif_data_binds
+sif_record_run "$SIF_FILE"
 RUN_OPTS=(--cleanenv)
 
 # Dev mode: bind-mount host workspace into container
 if [ "$MODE" = "dev" ]; then
-    container_ws="$("$RUNTIME" exec "$SIF_FILE" sh -c 'printf %s "${WORKSPACE_PATH:-/workspace}"')"
+    container_ws="$("$RUNTIME" exec "$SIF_FILE" sh -c 'printf %s "${WORKSPACE_PATH:-/workspace}"')" \
+        || { RUN_RC=$?; sif_record_exit "$RUN_RC"; exit "$RUN_RC"; }
     for dir in src config scripts dependencies; do
         [ ! -d "$WS_ROOT/$dir" ] || BIND_OPTS+=(--bind "$WS_ROOT/$dir:$container_ws/$dir")
     done
@@ -155,25 +162,13 @@ if [ -n "${WAYLAND_DISPLAY:-}" ]; then
 fi
 
 sif_gpu_flags
-sif_record_run "$SIF_FILE"
-
 log_info "Executing ${SIF_FILE} (mode=${MODE})..."
-if [ -n "${APP_CMD:-}" ] || [ "${#APP_ARGV[@]}" -gt 0 ]; then
-    # The entrypoint loads ROS/venv; the wrapper records the command's status.
-    read -r -a ENTRY <<< "$(sif_entry_args "$RUNTIME" "$SIF_FILE")"
-    if [ "${#ENTRY[@]}" -eq 0 ]; then
-        log_error 'Image has no DevKit entrypoint.'
-        sif_record_exit 1
-        exit 1
-    fi
+if [ "${COMMAND_ARGS[0]+set}" = set ]; then
+    entry_args="$(sif_entry_args "$RUNTIME" "$SIF_FILE")" || { RUN_RC=$?; sif_record_exit "$RUN_RC"; exit "$RUN_RC"; }
+    read -r -a ENTRY <<< "$entry_args"
     RUN_RC=0
-    if [ "${#APP_ARGV[@]}" -gt 0 ]; then
-        sif_run_and_record "$RUNTIME" exec "${RUN_OPTS[@]}" ${GPU_FLAGS[@]+"${GPU_FLAGS[@]}"} ${BIND_OPTS[@]+"${BIND_OPTS[@]}"} \
-            "$SIF_FILE" ${ENTRY[@]+"${ENTRY[@]}"} "${APP_ARGV[@]}" || RUN_RC=$?
-    else
-        sif_run_and_record "$RUNTIME" exec "${RUN_OPTS[@]}" ${GPU_FLAGS[@]+"${GPU_FLAGS[@]}"} ${BIND_OPTS[@]+"${BIND_OPTS[@]}"} \
-            "$SIF_FILE" ${ENTRY[@]+"${ENTRY[@]}"} bash -c "${APP_CMD}" || RUN_RC=$?
-    fi
+    sif_run_and_record "$RUNTIME" exec "${RUN_OPTS[@]}" ${GPU_FLAGS[@]+"${GPU_FLAGS[@]}"} ${BIND_OPTS[@]+"${BIND_OPTS[@]}"} \
+        "$SIF_FILE" "${ENTRY[@]}" "${COMMAND_ARGS[@]}" || RUN_RC=$?
     exit "$RUN_RC"
 else
     # A prod artifact has no interactive shell: --cleanenv strips APP_COMMAND and

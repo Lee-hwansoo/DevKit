@@ -30,6 +30,23 @@ HPC 및 클러스터 환경 배포를 위해 워크스페이스를 단일 이진
 | **`IMAGE_TAG=`** | `latest` | 릴리스 메타데이터(`/etc/devkit/devkit-release.json`)에 기록될 태그 |
 | **`SOURCE_DATE_EPOCH=`** | *(없음)* | 재현 가능 빌드용 고정 타임스탬프 |
 
+### macOS에서 만든 아카이브를 Linux에서 SIF로 변환
+
+아래 예시는 Apple Silicon에서 x86-64 계산 노드에 배포할 이미지를 만듭니다.
+
+```bash
+TARGETARCH=amd64 BAKE_FORMAT=oci make bake-prod ENV=dev SIF_FILE="$PWD/myproject-dev-prod-amd64.sif"
+```
+
+`.oci.tar`, `.oci.tar.sha256`, `.oci.tar.provenance` 세 파일을 Linux로 전송합니다.
+Linux의 DevKit 체크아웃에서 다음 명령을 실행합니다.
+
+```bash
+bash scripts/apptainer_bake.sh --import-oci /scratch/user/images/myproject-dev-prod-amd64.oci.tar
+```
+
+변환은 아카이브의 해시를 확인하고 OCI 출처를 새 SIF에 이어 붙입니다.
+결과는 같은 디렉터리의 `.sif`, `.sif.sha256`, `.sif.provenance`입니다.
 
 ---
 

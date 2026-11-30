@@ -40,13 +40,16 @@ sif_project_name() {
     printf '%s' "${name:-devkit}"
 }
 
-# sif_entry_args <runtime> <sif> — entrypoint prefix for a command, or nothing.
+# sif_entry_args <runtime> <sif> — entrypoint prefix for a command.
 # `apptainer exec` skips the image ENTRYPOINT, so a bare command starts with no
 # ROS/venv/GPU environment. Dev entrypoint takes `--env <cmd>`, prod execs "$@".
-# Read into an array: read -r -a ENTRY <<< "$(sif_entry_args …)".
 sif_entry_args() {
-    local rt="$1" sif="$2"
-    "$rt" exec "$sif" test -x /entrypoint.sh 2>/dev/null || return 0
+    local rt="$1" sif="$2" rc=0
+    "$rt" exec "$sif" test -x /entrypoint.sh || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log_error "Could not verify /entrypoint.sh inside $sif."
+        return "$rc"
+    fi
     printf '/entrypoint.sh'
     "$rt" exec "$sif" grep -q '"--env"' /entrypoint.sh 2>/dev/null && printf ' --env'
     return 0
@@ -117,30 +120,86 @@ sif_data_binds() {
     fi
 }
 
-# sif_record_run — Fills DEVKIT_RUN_RECORD with the path it wrote. Answers "what
-# ran, on what hardware, against which data" for a job nobody watched.
+sif_sha256() {
+    local digest
+    if command -v sha256sum >/dev/null 2>&1; then
+        digest="$(sha256sum < "$1")" || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        digest="$(shasum -a 256 < "$1")" || return 1
+    else
+        log_error 'Install sha256sum or shasum to identify SIF artifacts.'
+        return 1
+    fi
+    printf '%s\n' "${digest%% *}"
+}
+
+sif_publish_artifact() {
+    local staged="$1" destination="$2" build_metadata="$3" path digest size
+    for path in "$destination" "${destination}.sha256" "${destination}.provenance"; do
+        if [ -d "$path" ]; then
+            log_error "Artifact destination is a directory: $path"
+            return 1
+        fi
+    done
+    digest="$(sif_sha256 "$staged")" || return 1
+    size="$(LC_ALL=C wc -c < "$staged" | tr -d '[:space:]')" || return 1
+    printf '%s  %s\n' "$digest" "${destination##*/}" > "${staged}.sha256" || return 1
+    {
+        sed '/^artifact_bytes=/d; /^artifact_sha256=/d' "$build_metadata" &&
+        printf 'artifact_bytes=%s\nartifact_sha256=%s\n' "$size" "$digest"
+    } > "${staged}.provenance" || return 1
+    chmod 644 "$staged" &&
+        mv "$staged" "$destination" &&
+        mv "${staged}.sha256" "${destination}.sha256" &&
+        mv "${staged}.provenance" "${destination}.provenance"
+}
+
+sif_resolve_identity() {
+    local image="$1" expected="${2:-}" baked="" baked_bytes="" size="" provenance_hash=""
+    if [ -f "${image}.sha256" ]; then
+        baked="$(awk 'NR == 1 && $1 ~ /^[0-9a-f]+$/ && length($1) == 64 { print $1 }' "${image}.sha256")"
+    fi
+    if [ -f "${image}.provenance" ]; then
+        baked_bytes="$(sed -n 's/^artifact_bytes=//p' "${image}.provenance")"
+        provenance_hash="$(sed -n 's/^artifact_sha256=//p' "${image}.provenance")"
+    fi
+    size="$(LC_ALL=C wc -c < "$image" | tr -d '[:space:]')" || return 1
+    SIF_DIGEST_KIND=verified
+    SIF_PROVENANCE_MATCHES=false
+    if [ -n "$expected" ] || [ "${DEVKIT_VERIFY_SIF_HASH:-0}" = 1 ]; then
+        expected="${expected:-$baked}"
+        if [ -z "$expected" ]; then
+            log_error "No valid SHA-256 sidecar for $image. Transfer the .sha256 file alongside the SIF."
+            return 1
+        fi
+        SIF_DIGEST="$(sif_sha256 "$image")" || return 1
+        if [ "$SIF_DIGEST" != "$expected" ]; then
+            log_error "SIF SHA-256 mismatch: $image. Use the exact artifact selected for this run."
+            return 1
+        fi
+    elif [ -n "$baked" ] && [ "$size" = "$baked_bytes" ] \
+         && [ "${provenance_hash:-$baked}" = "$baked" ]; then
+        SIF_DIGEST="$baked"
+        SIF_DIGEST_KIND=at_bake
+    else
+        SIF_DIGEST="$(sif_sha256 "$image")" || return 1
+    fi
+    if [ "$SIF_DIGEST" = "${provenance_hash:-$baked}" ] && [ "$size" = "$baked_bytes" ]; then
+        SIF_PROVENANCE_MATCHES=true
+    fi
+}
+
+# sif_record_run <image> [submitted hash] — start a run record after checking its identity.
 sif_record_run() {
     # Avoid command/environment dumps: arguments may contain secrets.
     local sif="$1" root="${SLURM_RUN_ROOT:-${WS_ROOT}/logs}"
+    sif_resolve_identity "$sif" "${2:-}" || return 1
     mkdir -p "$root"
     DEVKIT_RUN_RECORD="$root/devkit-${SLURM_JOB_ID:-local}-$(date -u +%Y%m%dT%H%M%S)-$$.txt"
-    # Prefer the sidecar written at bake time: hashing a multi-GB SIF on every
-    # launch costs minutes for a value fixed when the artifact was created.
     (umask 077; {
         printf 'image=%s\njob=%s\narray_task=%s\nstarted=%s\n' "$sif" \
             "${SLURM_JOB_ID:-local}" "${SLURM_ARRAY_TASK_ID:-}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        # Size detects truncation, not same-size replacements. Only a fresh
-        # hash (DEVKIT_VERIFY_SIF_HASH=1) verifies the current file's identity.
-        sif_bytes_now="$(wc -c < "$sif" 2>/dev/null | tr -d " " || true)"
-        sif_bytes_bake="$(sed -n "s/^artifact_bytes=//p" "${sif}.provenance" 2>/dev/null || true)"
-        if [ "${DEVKIT_VERIFY_SIF_HASH:-0}" != "1" ] && [ -f "${sif}.sha256" ] \
-           && [ -n "$sif_bytes_bake" ] && [ "$sif_bytes_now" = "$sif_bytes_bake" ]; then
-            printf 'sha256_at_bake=%s\n' "$(cut -d" " -f1 < "${sif}.sha256")"
-        elif command -v sha256sum >/dev/null; then
-            printf 'sha256_verified=%s\n' "$(sha256sum "$sif" | cut -d" " -f1)"
-        elif command -v shasum >/dev/null; then
-            printf 'sha256_verified=%s\n' "$(shasum -a 256 "$sif" | cut -d" " -f1)"
-        fi
+        printf 'sha256_%s=%s\n' "$SIF_DIGEST_KIND" "$SIF_DIGEST"
         # What the scheduler GRANTED, which is rarely what the script asked for.
         printf 'partition=%s\nnodelist=%s\nnodes=%s\nntasks=%s\ncpus_per_task=%s\nmem=%s\ngpus=%s\naccount=%s\n' \
             "${SLURM_JOB_PARTITION:-}" "${SLURM_JOB_NODELIST:-}" "${SLURM_JOB_NUM_NODES:-}" \
@@ -148,7 +207,7 @@ sif_record_run() {
             "${SLURM_GPUS:-${CUDA_VISIBLE_DEVICES:-}}" "${SLURM_JOB_ACCOUNT:-}"
         # The OCI identity behind the SIF, written at bake time. Without it the run
         # record stops at "some SIF" and cannot reach the build that made it.
-        if [ -f "${sif}.provenance" ]; then cat "${sif}.provenance"; fi
+        if [ "$SIF_PROVENANCE_MATCHES" = true ]; then cat "${sif}.provenance"; fi
         # Which data the run saw. A VERSION file in the data root is the cheapest
         # thing a site can drop in to make "which dataset" answerable later.
         printf 'data_root=%s\ndata_version=%s\n' "${SLURM_DATA_ROOT:-}" \

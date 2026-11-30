@@ -132,7 +132,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
     bash ca-certificates curl file git gnupg2 \
-    build-essential ccache cmake g++ gcc libasio-dev libboost-dev libboost-chrono-dev libboost-filesystem-dev libboost-program-options-dev libboost-regex-dev libboost-serialization-dev libboost-system-dev libboost-thread-dev libeigen3-dev libtbb-dev libyaml-cpp-dev make ninja-build python3-dev && \
+    build-essential ccache cmake g++ gcc libasio-dev libboost-dev libboost-chrono-dev libboost-filesystem-dev libboost-program-options-dev libboost-regex-dev libboost-serialization-dev libboost-thread-dev libeigen3-dev libtbb-dev libyaml-cpp-dev make ninja-build python3-dev && \
     apt-get autoremove -y && \
     rm -rf /tmp/* /var/tmp/*
 
@@ -407,7 +407,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     if [ "$PROD_ENV" = ros ]; then \
         bash /tmp/util_apt_helper.sh setup-ros-repo ${ROS_DISTRO} && \
         bash /tmp/util_apt_helper.sh install-packages runtime ${ROS_DISTRO} && \
-        bash /tmp/util_apt_helper.sh purge-bootstrap ${ROS_DISTRO}; \
+        bash /tmp/util_apt_helper.sh purge-bootstrap ${ROS_DISTRO} && \
+        printf '%s\n' "$ROS_DISTRO" > /etc/devkit/ros-distro; \
     else \
         bash /tmp/util_apt_helper.sh install-packages runtime && \
         bash /tmp/util_apt_helper.sh purge-bootstrap; \

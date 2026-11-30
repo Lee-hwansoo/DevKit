@@ -13,6 +13,25 @@ devkit_require "util_logging.sh"
 devkit_require "util_sif_common.sh"
 LOG_PREFIX="[Bake]"
 
+if [ "${1:-}" = --import-oci ]; then
+    if [ $# -ne 2 ] || [[ "$2" != *.oci.tar ]]; then
+        log_error 'Usage: apptainer_bake.sh --import-oci <archive.oci.tar>'
+        exit 2
+    fi
+    archive="$(cd "$(dirname "$2")" && pwd -P)/${2##*/}"
+    sif="${SIF_FILE:-${archive%.oci.tar}.sif}"
+    DEVKIT_VERIFY_SIF_HASH=1 sif_resolve_identity "$archive"
+    [ "$SIF_PROVENANCE_MATCHES" = true ] || { log_error "Build provenance does not match $archive."; exit 1; }
+    runtime="$(sif_runtime)"
+    stage="$(mktemp -d "$(dirname "$sif")/.devkit-bake.XXXXXX")"
+    trap 'rm -rf "$stage"' EXIT
+    staged="$stage/${sif##*/}"
+    sif_run_and_record "$runtime" build --force "$staged" "docker-archive://$archive"
+    sif_publish_artifact "$staged" "$sif" "${archive}.provenance"
+    log_ok "SIF artifact baked successfully: $sif"
+    exit 0
+fi
+
 MODE="dev"
 ENV_NAME="${ENV:-ros}"
 SHARE_MODE="false"
@@ -26,6 +45,7 @@ while [ $# -gt 0 ]; do
         --share) SHARE_MODE="true"; shift ;;
         -h|--help)
             echo "Usage: apptainer_bake.sh [--mode dev|prod] [--env ros|dev] [--share]"
+            echo "       apptainer_bake.sh --import-oci <archive.oci.tar>"
             exit 0 ;;
         *) log_error "Unknown option: $1"; exit 2 ;;
     esac
@@ -63,8 +83,7 @@ COMPOSE_PROJECT="$(sif_project_name)"
 SHARE_SUFFIX=""
 [ "$SHARE_MODE" = "true" ] && SHARE_SUFFIX="-share"
 SIF_FILE="${SIF_FILE:-${WS_ROOT}/${COMPOSE_PROJECT}-${ENV_NAME}-${MODE}${SHARE_SUFFIX}-${TARGETARCH}.sif}"
-IMAGE_TAG="${IMAGE_TAG:-$(devkit_env_value IMAGE_TAG)}"
-IMAGE_TAG="${IMAGE_TAG:-$(devkit_env_value IMAGE_TAG "${WS_ROOT}/.env.example")}"
+IMAGE_TAG="${IMAGE_TAG:-$(devkit_env_setting IMAGE_TAG)}"
 GIT_COMMIT="$(git -C "${WS_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 # PROD_FULL_CUDA is the SIF's own knob for the FULL_CUDA build arg. FULL_CUDA
 # belongs to the compose dev image and make exports it, so reading it here
@@ -104,9 +123,7 @@ for arg in APT_SNAPSHOT_DATE APT_SNAPSHOT_FALLBACK ROS_SNAPSHOT_DATE STRICT_GPG_
            UV_VERSION UV_PYTHON UV_EXTRA TARGETARCH \
            SYS_PYTHON_EXE UV_SYNC_FLAGS CMAKE_EXTRA_ARGS COLCON_EXTRA_FLAGS \
            CMAKE_C_STANDARD CMAKE_CXX_STANDARD CUDA_VERSION CUDNN_VERSION LANG TZ; do
-    value="${!arg:-}"
-    [ -n "$value" ] || value="$(devkit_env_value "$arg")"
-    [ -n "$value" ] || value="$(devkit_env_value "$arg" "${WS_ROOT}/.env.example")"
+    value="${!arg:-$(devkit_env_setting "$arg")}"
     [ -n "$value" ] && BUILD_ARGS+=(--build-arg "${arg}=${value}")
 done
 
@@ -148,7 +165,7 @@ actual_arch="$(docker image inspect --format '{{.Architecture}}' "$DOCKER_IMG")"
 
 # Record the OCI identity and declared base. A local tag may refer to a
 # different image from BuildKit's base, so only an explicit digest is recorded.
-write_provenance() {   # write_provenance <destination>
+write_provenance() {
     local base="${BASE_IMAGE:-ubuntu:22.04}" digest=""
     case "$base" in *@sha256:*) digest="${base##*@}" ;; esac
     {
@@ -157,43 +174,27 @@ write_provenance() {   # write_provenance <destination>
         printf 'base_digest=%s\n' "$digest"
         printf 'git_commit=%s\narch=%s\ndevkit_version=%s\n' \
             "$GIT_COMMIT" "$TARGETARCH" "$(cat "${WS_ROOT}/VERSION" 2>/dev/null || echo unknown)"
-        # Cheap staleness check for the sha256 sidecar: a run compares this
-        # against the artifact on disk instead of re-hashing gigabytes.
-        [ "${1##*.}" = provenance ] && [ -f "${1%.provenance}" ] && \
-            printf 'artifact_bytes=%s\n' "$(wc -c < "${1%.provenance}" | tr -d ' ')"
-    } > "$1"
+    }
 }
 docker save -o "$TEMP_ARCHIVE" "$DOCKER_IMG"
+artifact="$SIF_FILE"
 if [ "$BAKE_FORMAT" = oci ]; then
-    archive="${SIF_FILE%.sif}.oci.tar"
-    mv "$TEMP_ARCHIVE" "$archive"
-    # mktemp made it 0600 and `docker save -o` reused the inode: the whole point
-    # of this format is handing the file to whoever converts it on Linux.
-    chmod 644 "$archive" 2>/dev/null || true
-    write_provenance "${archive}.provenance"
-    log_ok "Docker/OCI transport archive: $archive"
-    log_detail "On Linux: apptainer build '${SIF_FILE##*/}' 'docker-archive://${archive##*/}'"
-    exit 0
+    artifact="${SIF_FILE%.sif}.oci.tar"
 fi
-log_info "Converting Docker image to SIF artifact: ${SIF_FILE}..."
-# Convert beside the destination and publish only after a successful build.
-TEMP_SIF="$(mktemp "${SIF_FILE}.XXXXXX")"
-trap 'rm -f "$TEMP_ARCHIVE" "$TEMP_SIF"' EXIT
-# Through sif_run_and_record: it forwards TERM/INT/HUP to the child and waits,
-# so a signal to this script no longer leaves apptainer building into a temp
-# file the EXIT trap has already removed — and re-creating minutes later.
-sif_run_and_record "$RUNTIME" build --force "$TEMP_SIF" "docker-archive://${TEMP_ARCHIVE}"
-mv "$TEMP_SIF" "$SIF_FILE"
-chmod 644 "$SIF_FILE" 2>/dev/null || true
-# Hash once, here: every run and every job submission wants this digest, and
-# re-reading a multi-GB artifact per launch is minutes of I/O for a value that
-# cannot change. sif_record_run reuses the sidecar when it is present.
-if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$(dirname "$SIF_FILE")" && sha256sum "$(basename "$SIF_FILE")") > "${SIF_FILE}.sha256"
-elif command -v shasum >/dev/null 2>&1; then
-    (cd "$(dirname "$SIF_FILE")" && shasum -a 256 "$(basename "$SIF_FILE")") > "${SIF_FILE}.sha256"
+stage="$(mktemp -d "$(dirname "$artifact")/.devkit-bake.XXXXXX")"
+staged="$stage/${artifact##*/}"
+trap 'rm -rf "$stage"; rm -f "$TEMP_ARCHIVE"' EXIT
+if [ "$BAKE_FORMAT" = oci ]; then
+    mv "$TEMP_ARCHIVE" "$staged"
+else
+    log_info "Converting Docker image to SIF artifact: $artifact..."
+    sif_run_and_record "$RUNTIME" build --force "$staged" "docker-archive://${TEMP_ARCHIVE}"
 fi
-
-write_provenance "${SIF_FILE}.provenance"
-
-log_ok "SIF artifact baked successfully: ${SIF_FILE}"
+write_provenance > "$stage/build.provenance"
+sif_publish_artifact "$staged" "$artifact" "$stage/build.provenance"
+if [ "$BAKE_FORMAT" = oci ]; then
+    log_ok "Docker/OCI transport archive: $artifact"
+    log_detail "On Linux: bash scripts/apptainer_bake.sh --import-oci '${artifact##*/}'"
+else
+    log_ok "SIF artifact baked successfully: $artifact"
+fi

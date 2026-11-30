@@ -10,6 +10,14 @@ WS_ROOT="${WORKSPACE_PATH:-/workspace}"
 # Spelled here, not sourced from config/util_paths.sh: the artifact copies
 # install/ only, so this file is the whole path SSOT it has.
 WS_VENV="${WS_ROOT}/install/.venv"
+if [ -f /etc/devkit/ros-distro ]; then
+    IFS= read -r ROS_DISTRO < /etc/devkit/ros-distro
+    export ROS_DISTRO
+    if [ ! -f "/opt/ros/${ROS_DISTRO}/setup.bash" ]; then
+        echo "  [ERROR] ROS ${ROS_DISTRO} setup is missing from the production image." >&2
+        exit 1
+    fi
+fi
 ROS_SETUP="/opt/ros/${ROS_DISTRO:-humble}/setup.bash"
 INSTALL_SETUP="${WS_ROOT}/install/setup.bash"
 VENV_ACTIVATE="${WS_VENV}/bin/activate"
