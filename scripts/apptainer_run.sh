@@ -92,8 +92,11 @@ if [ "$MODE" = "slurm" ]; then
     export DEVKIT_REPO_ROOT="${DEVKIT_REPO_ROOT:-$WS_ROOT}"
     case "$DEVKIT_REPO_ROOT" in /*) ;; *) log_error 'DEVKIT_REPO_ROOT must be an absolute compute-node path.'; exit 2 ;; esac
     sif_resolve_identity "$SIF_FILE" || exit 1
+    # Compare physical paths: macOS can expose the same workspace via /var and /private/var.
+    local_root="$(cd "$WS_ROOT" && pwd -P)"
+    local_prefix="${local_root%/}/"
     submit_image="$SIF_FILE"
-    case "$SIF_FILE" in "$WS_ROOT/"*) submit_image="${DEVKIT_REPO_ROOT%/}/${SIF_FILE#"$WS_ROOT/"}" ;; esac
+    case "$SIF_FILE" in "$local_prefix"*) submit_image="${DEVKIT_REPO_ROOT%/}/${SIF_FILE#"$local_prefix"}" ;; esac
     mkdir -p "$WS_ROOT/logs"
 
     # DEVKIT_SLURM_* → sbatch flags, which override slurm_run.sh's #SBATCH

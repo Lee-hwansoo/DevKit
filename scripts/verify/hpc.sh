@@ -234,9 +234,11 @@ else
     grep -qxF 'python3 -c "pass"' "$submit_probe/argv" \
         || log_err "the job command reaches sbatch split across arguments; inner quoting is lost."
 fi
+submit_alias="$(probe_dir)/workspace-link"
+ln -s "$submit_probe" "$submit_alias"
 (
-    export PATH="$submit_probe/bin:$probe_min_path" WORKSPACE_PATH="$submit_probe"
-    export SIF_FILE="$submit_probe/artifact.sif" DEVKIT_REPO_ROOT=/compute/shared/devkit
+    export PATH="$submit_probe/bin:$probe_min_path" WORKSPACE_PATH="$submit_alias"
+    export SIF_FILE="$submit_alias/artifact.sif" DEVKIT_REPO_ROOT=/compute/shared/devkit
     bash scripts/apptainer_run.sh --mode slurm --env dev -- 'command with spaces'
 ) >/dev/null 2>&1 || log_err "Submission failed with an explicit compute-node path."
 for submit_arg in '--chdir=/compute/shared/devkit' '/compute/shared/devkit/artifact.sif' '--' 'command with spaces'; do
