@@ -87,7 +87,9 @@ jobs:
   arm64-image:
     needs: contracts
     name: ARM64 production image (QEMU)
-    runs-on: ubuntu-latest
+    # Pin away from ubuntu-latest (ubuntu-26.04 / kernel 7.0), where
+    # qemu-aarch64 intermittently hit SIGSEGV in libc-bin triggers.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
